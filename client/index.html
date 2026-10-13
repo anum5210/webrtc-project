@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>WebRTC Voice + Text Calling</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -75,9 +76,9 @@
               <svg class="icon-off"><use href="#i-mic-off"/></svg>
               <span id="muteLabel" class="round-label">Mute</span>
             </button>
-            <button id="callButton" type="button" class="round-button call" disabled title="Available in Phase 5">
+            <button id="callButton" type="button" class="round-button call" disabled>
               <svg><use href="#i-phone"/></svg>
-              <span class="round-label">Start call</span>
+              <span id="callLabel" class="round-label">Start call</span>
             </button>
           </div>
           <audio id="remoteAudio" autoplay></audio>

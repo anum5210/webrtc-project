@@ -12,5 +12,8 @@ export const AUDIO_CONSTRAINTS = {
   video: false,
 };
 
-// ICE servers are added in Phase 5 (STUN) and Phase 10 (TURN).
-export const ICE_SERVERS = [];
+// Temporary public STUN server. Phase 9/10 replace this with our own coturn
+// STUN + TURN server.
+export const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+];

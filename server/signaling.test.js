@@ -61,6 +61,10 @@ test('rooms admit two peers, relay signaling, and notify on leave', async (t) =>
   send(second, answer);
   assert.deepEqual(await receivedAnswer, answer);
 
+  const receivedHangup = nextMessage(second);
+  send(first, { type: 'hangup' });
+  assert.deepEqual(await receivedHangup, { type: 'hangup' });
+
   const full = nextMessage(third);
   send(third, { type: 'join', room: 'abc123' });
   assert.deepEqual(await full, { type: 'full' });

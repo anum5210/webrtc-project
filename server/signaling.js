@@ -87,7 +87,7 @@ function createSignalingServer(port = 8080) {
         return;
       }
 
-      if (message.type !== 'offer' && message.type !== 'answer' && message.type !== 'candidate') {
+      if (!['offer', 'answer', 'candidate', 'hangup'].includes(message.type)) {
         send(ws, { type: 'error', message: 'Unsupported message type.' });
         return;
       }

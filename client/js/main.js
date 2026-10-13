@@ -1,6 +1,6 @@
 import { SIGNALING_URL } from './config.js';
 import { SignalingClient } from './signaling.js';
-import { getLocalAudio, stopStream, watchAudioLevel } from './webrtc.js';
+import { CallSession, getLocalAudio, stopStream, watchAudioLevel } from './webrtc.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -16,8 +16,11 @@ const ui = {
   localTile: $('localTile'),
   localAvatar: document.querySelector('#localTile .avatar'),
   peerTile: $('peerTile'),
+  peerAvatar: document.querySelector('#peerTile .avatar'),
   peerStatus: $('peerStatus'),
+  remoteAudio: $('remoteAudio'),
   callButton: $('callButton'),
+  callLabel: $('callLabel'),
   muteButton: $('muteButton'),
   muteLabel: $('muteLabel'),
   micLevel: $('micLevel'),
@@ -34,6 +37,19 @@ const state = {
   peers: 0,
   localStream: null,
   stopMeter: null,
+  // The peer that joined the room first is "polite": if both peers press
+  // Start Call at the same time, it gives way and answers the other offer.
+  polite: false,
+  call: null,
+  callState: 'idle',
+  stopRemoteMeter: null,
+};
+
+const CALL_STATUS = {
+  new: ['Starting call…', 'warn'],
+  connecting: ['Connecting call…', 'warn'],
+  connected: ['In call', 'ok'],
+  disconnected: ['Connection interrupted', 'warn'],
 };
 
 function setStatus(text, kind = 'idle') {
@@ -66,8 +82,10 @@ function render() {
   ui.joinButton.classList.toggle('danger', inRoom && !state.joining);
   ui.copyLinkButton.hidden = !inRoom;
 
-  // Calling is wired up in Phase 5; the button only becomes active then.
-  ui.callButton.disabled = true;
+  const inCall = state.call !== null;
+  ui.callButton.disabled = !inCall && !(inRoom && !state.joining && state.peers === 2);
+  ui.callButton.classList.toggle('end', inCall);
+  ui.callLabel.textContent = inCall ? 'End call' : 'Start call';
   ui.muteButton.disabled = !micOn;
   ui.muteButton.setAttribute('aria-pressed', String(muted));
   ui.muteLabel.textContent = muted ? 'Unmute' : 'Mute';
@@ -77,7 +95,13 @@ function render() {
 
   const peerPresent = inRoom && state.peers === 2;
   ui.peerTile.dataset.present = String(peerPresent);
-  ui.peerStatus.textContent = !inRoom ? 'Not in room' : peerPresent ? 'In room' : 'Waiting to join…';
+  ui.peerTile.dataset.inCall = String(state.callState === 'connected');
+  ui.peerStatus.textContent = !inRoom ? 'Not in room'
+    : !peerPresent ? 'Waiting to join…'
+    : !inCall ? 'In room'
+    : state.callState === 'connected' ? 'In call'
+    : state.callState === 'disconnected' ? 'Connection interrupted'
+    : 'Connecting…';
 
   ui.roomInfo.textContent = inRoom
     ? `Room "${state.room}": ${state.peers} of 2 peers present.`
@@ -101,7 +125,73 @@ function stopMicrophone() {
   state.localStream = null;
 }
 
+function roomStatus() {
+  if (state.room === null) return;
+  setStatus(state.peers === 2 ? 'Peer in room' : 'Waiting for peer', state.peers === 2 ? 'ok' : 'warn');
+}
+
+function createCall() {
+  const session = new CallSession({
+    localStream: state.localStream,
+    polite: state.polite,
+    onSignal: (message) => {
+      if (signaling.isOpen) signaling.send(message);
+    },
+    onRemoteStream: (stream) => {
+      if (session !== state.call || ui.remoteAudio.srcObject === stream) return;
+      ui.remoteAudio.srcObject = stream;
+      ui.remoteAudio.play().catch((error) => log(`Remote audio blocked: ${error.message}`, true));
+      state.stopRemoteMeter = watchAudioLevel(stream, (level) => {
+        ui.peerAvatar.style.setProperty('--level', level.toFixed(2));
+      });
+      log('Receiving remote audio');
+    },
+    onStateChange: (connectionState) => {
+      if (session !== state.call) return;
+      state.callState = connectionState;
+      log(`Connection state: ${connectionState}`, connectionState === 'failed');
+      if (connectionState === 'failed' || connectionState === 'closed') {
+        endCall(connectionState === 'failed' ? 'Call failed' : 'Call ended');
+        if (connectionState === 'failed') setStatus('Call failed', 'error');
+        return;
+      }
+      setStatus(...CALL_STATUS[connectionState]);
+      render();
+    },
+  });
+  state.call = session;
+  state.callState = 'new';
+  render();
+  return session;
+}
+
+function endCall(reason) {
+  if (!state.call) return;
+  state.call.close();
+  state.call = null;
+  state.callState = 'idle';
+  state.stopRemoteMeter?.();
+  state.stopRemoteMeter = null;
+  ui.remoteAudio.srcObject = null;
+  log(reason);
+  roomStatus();
+  render();
+}
+
+async function startCall() {
+  const session = createCall();
+  setStatus(...CALL_STATUS.new);
+  log('Calling peer…');
+  try {
+    await session.start();
+  } catch (error) {
+    log(`Could not start call: ${error.message}`, true);
+    endCall('Call ended');
+  }
+}
+
 function resetRoom() {
+  endCall('Call ended');
   stopMicrophone();
   state.room = null;
   state.peers = 0;
@@ -155,6 +245,7 @@ signaling.on('open', () => log(`Connected to signaling server ${SIGNALING_URL}`)
 signaling.on('joined', ({ peers }) => {
   state.joining = false;
   state.peers = peers;
+  state.polite = peers === 1;
   log(`Joined room "${state.room}" (${peers}/2 peers)`);
   setStatus(peers === 2 ? 'Peer in room' : 'Waiting for peer', peers === 2 ? 'ok' : 'warn');
   render();
@@ -175,10 +266,40 @@ signaling.on('peer-joined', () => {
 
 signaling.on('peer-left', () => {
   state.peers = 1;
+  state.polite = true;
   log('Peer left the room');
+  endCall('Call ended: peer left');
   setStatus('Waiting for peer', 'warn');
   render();
 });
+
+signaling.on('offer', async ({ sdp }) => {
+  if (state.room === null || !state.localStream) return;
+  if (!state.call) log('Incoming call, answering');
+  const session = state.call ?? createCall();
+  try {
+    const answered = await session.handleOffer(sdp);
+    if (!answered) log('Both peers called at once; waiting for the peer to answer our offer');
+  } catch (error) {
+    log(`Could not answer call: ${error.message}`, true);
+    endCall('Call ended');
+  }
+});
+
+signaling.on('answer', async ({ sdp }) => {
+  try {
+    await state.call?.handleAnswer(sdp);
+  } catch (error) {
+    log(`Could not apply answer: ${error.message}`, true);
+    endCall('Call ended');
+  }
+});
+
+signaling.on('candidate', ({ candidate }) => {
+  state.call?.handleCandidate(candidate);
+});
+
+signaling.on('hangup', () => endCall('Peer ended the call'));
 
 signaling.on('error', ({ message }) => log(`Server error: ${message}`, true));
 
@@ -201,6 +322,15 @@ ui.joinForm.addEventListener('submit', (event) => {
 });
 
 ui.muteButton.addEventListener('click', toggleMute);
+
+ui.callButton.addEventListener('click', () => {
+  if (state.call) {
+    if (signaling.isOpen) signaling.send({ type: 'hangup' });
+    endCall('Call ended');
+  } else {
+    startCall();
+  }
+});
 
 ui.randomRoomButton.addEventListener('click', () => {
   ui.roomInput.value = Math.random().toString(36).slice(2, 8);

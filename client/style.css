@@ -471,6 +471,20 @@ button:focus-visible {
   color: #ffffff;
 }
 
+.round-button.call.end svg {
+  background: var(--error);
+  transform: rotate(135deg);
+}
+
+.round-button.call.end:hover svg {
+  transform: rotate(135deg) scale(1.05);
+}
+
+.tile[data-in-call="true"] .tile-meta {
+  color: var(--ok);
+  font-weight: 600;
+}
+
 .round-button[aria-pressed="true"] svg {
   background: var(--error);
   border-color: transparent;

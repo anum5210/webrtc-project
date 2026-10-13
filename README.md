@@ -33,9 +33,9 @@ these JSON messages:
   with `joined` and the current peer count, or `full` if two clients are
   already in the room. When another client joins, existing room members
   receive `peer-joined`.
-- Send `offer` or `answer` messages with an `sdp` string, or a `candidate`
-  message with a candidate object. The server relays these to the other
-  client in the room.
+- Send `offer` or `answer` messages with an `sdp` string, a `candidate`
+  message with a candidate object, or `{"type":"hangup"}` to end a call. The
+  server relays these to the other client in the room.
 - Send `{"type":"leave"}` to leave. The other client receives `peer-left`.
   Disconnecting also removes the client from its room and notifies its peer.
 - Invalid JSON, malformed messages, and unsupported message types receive an
@@ -49,7 +49,7 @@ npm test
 ```
 
 The tests verify room capacity, `peer-joined`/`peer-left` notifications,
-offer/answer/candidate relaying, and that invalid JSON returns an error
+offer/answer/candidate/hangup relaying, and that invalid JSON returns an error
 without disconnecting the client.
 
 ## Run the signaling server
@@ -94,8 +94,8 @@ What works in this phase:
   invite link** copies a URL with `?room=<id>`, and opening that URL fills in
   the room ID automatically.
 
-Start Call, chat, the connection-type badge, and the stats panel are shown
-but stay inactive until later phases
+Chat, the connection-type badge, and the stats panel are shown but stay
+inactive until later phases. Start Call works from Phase 4.
 
 ### Run the client
 
@@ -139,3 +139,67 @@ signaling server, add `?signal=ws://host:port` to the page URL.
    peer".
 7. Stop the signaling server. Joined tabs should show "Disconnected from
    server".
+
+## Phase 4: Peer connection and SDP offer/answer
+
+Two browsers in the same room can now make a voice call. Audio flows directly
+between the browsers over WebRTC; the signaling server only relays the setup
+messages.
+
+| File | What it does in this phase |
+| --- | --- |
+| `client/js/webrtc.js` | `CallSession` wraps one `RTCPeerConnection`: adds the mic track, creates the offer or answer, queues ICE candidates, and reports connection state |
+| `client/js/main.js` | Start/End Call button, answers incoming offers, plays remote audio, maps connection states to the status badge |
+| `client/js/config.js` | `ICE_SERVERS`: Google's public STUN server for now; replaced by our coturn server in a later phase |
+| `server/signaling.js` | Also relays `hangup` |
+
+How a call is set up:
+
+1. When both peers are in the room, either one presses **Start Call**. That
+   peer is the caller: it creates an `RTCPeerConnection`, adds its mic track,
+   creates an SDP offer, and sends `{"type":"offer","sdp":"..."}`.
+2. The other peer answers automatically: it sets the offer as its remote
+   description, creates an answer, and sends `{"type":"answer","sdp":"..."}`.
+3. Both peers send each ICE candidate they find as a `candidate` message and
+   add the candidates they receive. Candidates that arrive before the remote
+   description is set are queued and added afterwards.
+4. When `connectionState` becomes `connected`, the status shows "In call",
+   the remote audio plays through `<audio id="remoteAudio" autoplay>`, and the
+   peer's avatar glows when they speak.
+
+Other behaviour:
+
+- **End Call** closes the connection and sends `hangup`, so the other peer
+  ends the call immediately. Leaving the room or the peer leaving also ends
+  the call.
+- If both peers press Start Call at the same time (glare), the peer that
+  joined the room first drops its own offer and answers the other one, so the
+  call still connects.
+- If the connection fails, the status shows "Call failed" and the call can
+  be started again.
+
+Only SDP and ICE candidates go through the server. The server needs `sdp` as a
+string, so the client sends `offer.sdp`, not the whole offer object.
+
+### Test Phase 4
+
+1. Start the signaling server and the client as described in
+   [Run the client](#run-the-client).
+2. Open `http://localhost:3000` in two tabs and join the same room in both.
+3. Press **Start Call** in one tab. Both tabs should show "In call" within a
+   few seconds, and the event log shows the connection states.
+4. Speak into the mic. Because both tabs are on the same machine you will
+   hear yourself through the other tab, and the Peer avatar glows. Use
+   headphones to avoid feedback. (A second device can't join yet: browsers
+   only allow the microphone on `localhost` or HTTPS, and a LAN address over
+   plain HTTP is neither. Cross-device testing comes with the HTTPS setup in
+   a later phase.)
+5. Press **Mute** in one tab and check that the other tab's Peer avatar stops
+   glowing.
+6. Press **End Call**. Both tabs should go back to "Peer in room".
+7. Start a call again, then press **Leave** in one tab. The other tab should
+   end the call and show "Waiting for peer".
+
+To debug a call in Chrome, open `chrome://webrtc-internals` in another tab.
+It shows the SDP, the ICE candidates, and the connection state of each peer
+connection.
