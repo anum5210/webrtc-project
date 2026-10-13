@@ -26,6 +26,7 @@ const ui = {
   muteLabel: $('muteLabel'),
   micLevel: $('micLevel'),
   micStatus: $('micStatus'),
+  statSetup: $('statSetup'),
   eventLog: $('eventLog'),
   logCount: $('logCount'),
 };
@@ -64,14 +65,30 @@ const state = {
   call: null,
   callState: 'idle',
   stopRemoteMeter: null,
+  // When the current call connected (Date.now()), for the duration timer.
+  connectedAt: null,
+  durationTimer: null,
 };
 
+// Readable text for every RTCPeerConnection.connectionState. failed and
+// closed end the call (see onStateChange), so their text is shown after it.
 const CALL_STATUS = {
   new: ['Starting call…', 'warn'],
   connecting: ['Connecting call…', 'warn'],
   connected: ['In call', 'ok'],
   disconnected: ['Connection interrupted', 'warn'],
+  failed: ['Call failed', 'error'],
+  closed: ['Call ended', 'idle'],
 };
+
+function formatDuration(ms) {
+  const total = Math.floor(ms / 1000);
+  const minutes = Math.floor(total / 60);
+  const seconds = String(total % 60).padStart(2, '0');
+  return minutes >= 60
+    ? `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}:${seconds}`
+    : `${String(minutes).padStart(2, '0')}:${seconds}`;
+}
 
 function setStatus(text, kind = 'idle') {
   ui.statusLabel.textContent = text;
@@ -127,7 +144,8 @@ function render() {
   ui.peerStatus.textContent = !inRoom ? 'Not in room'
     : !peerPresent ? 'Waiting to join…'
     : !inCall ? 'In room'
-    : state.callState === 'connected' ? 'In call'
+    : state.callState === 'connected'
+      ? `In call · ${formatDuration(Date.now() - (state.connectedAt ?? Date.now()))}`
     : state.callState === 'disconnected' ? 'Connection interrupted'
     : 'Connecting…';
 
@@ -192,14 +210,26 @@ function createCall() {
       state.callState = connectionState;
       log(`Connection state: ${connectionState}`, connectionState === 'failed');
       if (connectionState === 'failed' || connectionState === 'closed') {
-        endCall(connectionState === 'failed' ? 'Call failed' : 'Call ended');
+        endCall(CALL_STATUS[connectionState][0]);
         if (connectionState === 'failed') {
-          setStatus('Call failed', 'error');
+          setStatus(...CALL_STATUS.failed);
           // No candidate pair was ever selected, so there is no path type to
           // show. Say so until the next call starts.
           setConnectionBadge('Connection: no path found', 'ICE tried every candidate pair and none worked. See the event log for the reason.', 'failed');
         }
         return;
+      }
+      if (connectionState === 'connected') {
+        // Only the first connect starts the timer and sets the setup time; a
+        // reconnect after "disconnected" keeps counting the same call.
+        if (state.connectedAt === null) {
+          state.connectedAt = Date.now();
+          state.durationTimer = setInterval(render, 1000);
+        }
+        if (session.setupTimeMs !== null) {
+          ui.statSetup.textContent = `${session.setupTimeMs} ms`;
+          ui.statSetup.title = `Measured as ${session.role}: from the offer being ${session.role === 'callee' ? 'received' : 'created'} until connected`;
+        }
       }
       setStatus(...CALL_STATUS[connectionState]);
       render();
@@ -213,6 +243,8 @@ function createCall() {
   });
   state.call = session;
   state.callState = 'new';
+  ui.statSetup.textContent = 'measuring…';
+  ui.statSetup.title = '';
   // The path type is only known once connected; until then ICE is still
   // trying candidate pairs.
   setConnectionBadge('Connection: checking…');
@@ -222,9 +254,19 @@ function createCall() {
 
 function endCall(reason) {
   if (!state.call) return;
+  const { setupTimeMs } = state.call;
   state.call.close();
   state.call = null;
   state.callState = 'idle';
+  clearInterval(state.durationTimer);
+  state.durationTimer = null;
+  if (state.connectedAt !== null) {
+    log(`Call duration: ${formatDuration(Date.now() - state.connectedAt)}`);
+  }
+  state.connectedAt = null;
+  // Keep the last setup time on screen so it can be recorded after the call;
+  // a call that never connected has none.
+  if (setupTimeMs === null) ui.statSetup.textContent = '—';
   state.stopRemoteMeter?.();
   state.stopRemoteMeter = null;
   ui.remoteAudio.srcObject = null;

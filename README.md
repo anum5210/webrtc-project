@@ -23,7 +23,7 @@ cd server
 npm install
 ```
 
-## Phase 2: WebSocket signaling server
+## Phase 3: WebSocket signaling server
 
 The signaling server lets two clients in the same room exchange WebRTC
 connection setup messages. It listens on port `8081` by default and supports
@@ -41,7 +41,7 @@ these JSON messages:
 - Invalid JSON, malformed messages, and unsupported message types receive an
   `error` response.
 
-The server implementation is in `server/signaling.js`. To test Phase 2, run
+The server implementation is in `server/signaling.js`. To test Phase 3, run
 the automated WebSocket tests from the `server` directory:
 
 ```sh
@@ -64,7 +64,7 @@ The server listens on port `8081` by default (8080 is often taken by other
 software, such as Oracle Database). Set the `PORT` environment
 variable to use a different port.
 
-## Phase 3: Client UI and microphone access
+## Phase 4: Client UI and microphone access
 
 The browser client is in `client/`. It lets you enter a room ID, join the
 room through the signaling server, and check that your microphone works.
@@ -96,7 +96,7 @@ What works in this phase:
   the room ID automatically.
 
 Chat, the connection-type badge, and the stats panel are shown but stay
-inactive until later phases. Start Call works from Phase 4.
+inactive until later phases. Start Call works from Phase 5.
 
 ### Run the client
 
@@ -126,7 +126,7 @@ modules, so you must serve the `client` folder over HTTP. Opening
 The client connects to `ws://<page host>:8081` by default. To use a different
 signaling server, add `?signal=ws://host:port` to the page URL.
 
-### Test Phase 3
+### Test Phase 4
 
 1. Open `http://localhost:3000` in two tabs.
 2. In the first tab, enter `abc123`, press **Join**, and allow the
@@ -141,7 +141,7 @@ signaling server, add `?signal=ws://host:port` to the page URL.
 7. Stop the signaling server. Joined tabs should show "Disconnected from
    server".
 
-## Phase 4: Peer connection and SDP offer/answer
+## Phase 5: Peer connection and SDP offer/answer
 
 Two browsers in the same room can now make a voice call. Audio flows directly
 between the browsers over WebRTC; the signaling server only relays the setup
@@ -182,7 +182,7 @@ Other behaviour:
 Only SDP and ICE candidates go through the server. The server needs `sdp` as a
 string, so the client sends `offer.sdp`, not the whole offer object.
 
-### Test Phase 4
+### Test Phase 5
 
 1. Start the signaling server and the client as described in
    [Run the client](#run-the-client).
@@ -206,33 +206,49 @@ It shows the SDP, the ICE candidates, and the connection state of each peer
 connection.
 
 
-Phase 6: ICE candidates, STUN and cross-network testing
+## Phase 6: ICE candidates, STUN and cross-network testing
 
-Goal: make calls work between different networks and show where they stop working. Two tabs on one computer always connect, because both sit on the same network. Two devices on different networks have to find a path through their routers (NAT), and that is what ICE and STUN do.
+**Goal:** make calls work between different networks and show where they stop
+working. Two tabs on one computer always connect, because both sit on the
+same network. Two devices on different networks have to find a path through
+their routers (NAT), and that is what ICE and STUN do.
 
-How ICE and STUN fit together
+### How ICE and STUN fit together
 
-Each browser gathers candidates, which are possible addresses where it could receive audio. Both sides send their candidates to each other through the signaling server, then try the pairs until one works.
+Each browser gathers candidates, which are possible addresses where it could
+receive audio. Both sides send their candidates to each other through the
+signaling server, then try the pairs until one works.
 
-Candidate type	Where it comes from	Meaning
-host	The device's own network interface	Works on the same machine or LAN only
-srflx	A STUN server	The public address the STUN server saw (server reflexive). Lets two peers behind ordinary NATs connect directly
-prflx	The other peer, during connectivity checks	An address learned from the peer's connectivity checks instead of through signaling (peer reflexive). It can be a NAT mapping, but it also appears on a LAN when a candidate arrives late, so it does not prove STUN was needed
-relay	A TURN server	The media is relayed through the server. Not used until the TURN phase
+| Candidate type | Where it comes from | Meaning |
+| --- | --- | --- |
+| `host` | The device's own network interface | Works on the same machine or LAN only |
+| `srflx` | A STUN server | The public address the STUN server saw (server reflexive). Lets two peers behind ordinary NATs connect directly |
+| `prflx` | The other peer, during connectivity checks | An address learned from the peer's connectivity checks instead of through signaling (peer reflexive). It can be a NAT mapping, but it also appears on a LAN when a candidate arrives late, so it does not prove STUN was needed |
+| `relay` | A TURN server | The media is relayed through the server. Not used until the TURN phase |
 
-STUN only tells a device its own public address. It never carries audio. If a NAT gives a different public port for every destination (a symmetric NAT, also common behind carrier-grade NAT on mobile networks) the address STUN found is useless to the other peer, and the call fails. That is the reason the project needs TURN in a later phase.
+STUN only tells a device its own public address. It never carries audio. If a
+NAT gives a different public port for every destination (a symmetric NAT,
+also common behind carrier-grade NAT on mobile networks), the address STUN
+found is useless to the other peer, and the call fails. That is the reason
+the project needs TURN in a later phase.
 
-What changed in Phase 6
-File	Change
-client/js/webrtc.js	Logs every local and remote candidate by type, counts them, logs iceGatheringState and iceConnectionState with timings, logs onicecandidateerror, queues remote candidates until setRemoteDescription has run, reads the selected candidate pair once connected, and explains why ICE failed
-client/js/stats.js	New: parseCandidate, getSelectedPair (reads getStats()), connectionKind
-client/js/main.js	Shows the connection type in the Connection: badge, adds ICE diagnostics to the event log, resets the badge when a call ends
-client/js/config.js	The signaling URL now defaults to the page's own host and port (so it works through an HTTPS tunnel); adds a second Google STUN server
-server/signaling.js	Signaling logic is unchanged. It now also serves the client/ folder on the same port, so one tunnel carries both the page and the WebSocket
-What you see while a call connects
+### What changed in Phase 6
 
-Open the browser console (F12, Console tab) on the device that presses Start Call. The event log on the page shows the summaries, and the console also shows every candidate:
+| File | Change |
+| --- | --- |
+| `client/js/webrtc.js` | Logs every local and remote candidate by type, counts them, logs `iceGatheringState` and `iceConnectionState` with timings, logs `onicecandidateerror`, queues remote candidates until `setRemoteDescription` has run, reads the selected candidate pair once connected, and explains why ICE failed. Ends a call that is not connected after 30 seconds |
+| `client/js/stats.js` | New: `parseCandidate`, `getSelectedPair` (reads `getStats()`), `connectionKind` |
+| `client/js/main.js` | Shows the connection type in the **Connection** badge, adds ICE diagnostics to the event log, resets the badge when a call ends |
+| `client/js/config.js` | The signaling URL defaults to the page's own host and port (so it works through an HTTPS tunnel); adds a second Google STUN server |
+| `server/signaling.js` | Signaling logic is unchanged. It also serves the `client/` folder on the same port, so one tunnel carries both the page and the WebSocket, and pings every client every 25 seconds so tunnels do not close idle connections |
 
+### What you see while a call connects
+
+Open the browser console (F12, Console tab) on the device that presses Start
+Call. The event log on the page shows the summaries, and the console also
+shows every candidate (lines marked *console only*):
+
+```text
 ICE servers: stun:stun.l.google.com:19302, stun:stun1.l.google.com:19302
 local ICE candidate: host udp 6c1d0e2a-....local:54321          (console only)
 local ICE candidate: srflx udp 203.0.113.7:54321                (console only)
@@ -245,84 +261,213 @@ ICE connection state: connected (+1180 ms)
 Connected +1185 ms after the call started
 Candidates seen: local (host 1, srflx 1, relay 0); remote (host 1, srflx 1, relay 0)
 Selected path: srflx 203.0.113.7:54321 ↔ srflx 198.51.100.20:61234 (udp, RTT 62 ms) → STUN (srflx)
+```
 
 Notes:
 
-host addresses usually appear as random names ending in .local. Browsers hide the real LAN address with mDNS for privacy. This is normal.
-The Connection: badge shows the type of the path the call actually uses: Direct (host), Direct (prflx), STUN (srflx) or TURN (relay). The two peers can show different badges for the same call, because each one reports its own side of the selected pair. Hover over it to see both endpoints.
-A message such as ICE server error 701 ... means one STUN request got no answer. If the call still connects it can be ignored (it often refers to an IPv6 address).
-Run it on one computer (quick check)
-sh
+- `host` addresses usually appear as random names ending in `.local`.
+  Browsers hide the real LAN address with mDNS for privacy. This is normal.
+- The **Connection** badge shows the type of the path the call actually uses:
+  Direct (host), Direct (prflx), STUN (srflx) or TURN (relay). The two peers
+  can show different badges for the same call, because each one reports its
+  own side of the selected pair. Hover over it to see both endpoints.
+- A message such as `ICE server error 701 ...` means one STUN request got no
+  answer. If the call still connects it can be ignored (it often refers to an
+  IPv6 address).
+
+### Run it on one computer (quick check)
+
+```sh
 cd server
 npm install        # first time only
 npm start
+```
 
-Open http://localhost:8081 in two tabs, join the same room, and press Start Call. The badge shows Direct (host) because both tabs are on the same machine. This confirms the code works, but it does not test STUN.
+Open `http://localhost:8081` in two tabs, join the same room, and press
+**Start Call**. The badge shows Direct (host) because both tabs are on the
+same machine. This confirms the code works, but it does not test STUN.
 
-Test across two networks
+### Test across two networks
 
-To test STUN you need two devices on different networks, for example a laptop on home Wi-Fi and a second laptop or a phone on a mobile hotspot or mobile data. The microphone only works on HTTPS or localhost, and the other network cannot reach your localhost, so you expose the server through an HTTPS tunnel. The tunnel only carries the web page and the signaling messages. The audio still travels directly between the devices.
+To test STUN you need two devices on different networks, for example a
+laptop on home Wi-Fi and a second laptop or a phone on a mobile hotspot or
+mobile data. The microphone only works on HTTPS or `localhost`, and the other
+network cannot reach your `localhost`, so you expose the server through an
+HTTPS tunnel. The tunnel only carries the web page and the signaling
+messages. The audio still travels directly between the devices.
 
-Start the server on device A (the laptop on home Wi-Fi):
-sh
+1. Start the server on device A (the laptop on home Wi-Fi):
+
+   ```sh
    cd server
    npm start
-In a second terminal on device A, start a tunnel to port 8081. Use one of these: Cloudflare Tunnel (no account needed):
-sh
-   # install once: Windows  winget install --id Cloudflare.cloudflared
-   #               macOS    brew install cloudflared
-   cloudflared tunnel --url http://localhost:8081
+   ```
 
-ngrok (free account and auth token needed):
+2. In a second terminal on device A, start a tunnel to port 8081. Use one of
+   these:
 
-sh
-   ngrok http 8081
+   - Cloudflare Tunnel (no account needed):
 
-The tunnel prints an address like https://random-words.trycloudflare.com. It changes every time you restart the tunnel.
+     ```sh
+     # install once: Windows  winget install --id Cloudflare.cloudflared
+     #               macOS    brew install cloudflared
+     cloudflared tunnel --url http://localhost:8081
+     ```
 
-On device A, open the https://... tunnel address (or http://localhost:8081), enter a room ID such as abc123, press Join, and allow the microphone. Open the browser console (F12).
-On device B (on the other network), open the same https://... address, join the same room, and allow the microphone.
-On device A press Start Call. Wait up to about 30 seconds: a failing call is only declared failed after the browser has tried every candidate pair.
-Use headphones on both devices to avoid feedback. Speak on each side and check the other side hears you.
-Record the result in docs/phase6-test-log.md (candidate counts, the Selected path line, and whether it connected).
+   - ngrok (free account and auth token needed):
 
-Make sure the two devices really are on different networks. If both are on the same Wi-Fi they connect with host candidates and you learn nothing about STUN.
+     ```sh
+     ngrok http 8081
+     ```
 
-Check with webrtc-internals
+   The tunnel prints an address like `https://random-words.trycloudflare.com`.
+   It changes every time you restart the tunnel.
 
-Open chrome://webrtc-internals (Edge: edge://webrtc-internals) in a separate tab of the same browser before you press Start Call, on the device you are testing from. Each browser only shows its own connections.
+3. On device A, open the `https://...` tunnel address (or
+   `http://localhost:8081`), enter a room ID such as `abc123`, press **Join**,
+   and allow the microphone. Open the browser console (F12).
+4. On device B (on the other network), open the same `https://...` address,
+   join the same room, and allow the microphone.
+5. On device A press **Start Call**. Wait up to about 30 seconds: a failing
+   call is only declared failed after the browser has tried every candidate
+   pair.
+6. Use headphones on both devices to avoid feedback. Speak on each side and
+   check the other side hears you.
+7. Record the result in `docs/phase6-test-log.md` (candidate counts, the
+   `Selected path` line, and whether it connected).
 
-Expand the peer connection. The event log lists icegatheringstatechange, iceconnectionstatechange and every icecandidate with its type.
-The ICE candidate grid shows every candidate pair that was tried (local and remote address and type) and its state: succeeded or failed. The nominated pair is the one carrying the audio.
-The statistics graphs show the live candidate-pair and audio statistics (round-trip time, bytes sent and received, packets lost).
-Create dump saves everything as a file you can attach to the report.
-Reading the result
-What you see	What it means
-Badge Direct (host)	Both peers are on the same network or machine. Not a STUN test
-Badge STUN (srflx)	The call connected through NAT using STUN. STUN works for this pair of networks
-Badge Direct (prflx)	A direct path where one address was learned during connectivity checks. Check the other device's badge and the Candidates seen line: if the peers are on different networks this is still NAT traversal, on one network it is not
-Local candidates: host 1, srflx 0 and a warning	No srflx candidate: the STUN server was unreachable (UDP is blocked on that network, for example some campus or office networks)
-ICE failed ... Both sides found public (srflx) addresses but the direct path still failed	STUN worked but the NATs did not allow a direct path (symmetric or carrier-grade NAT). TURN is needed. This is the result that justifies the TURN phase
-ICE failed ... No candidates arrived from the peer	A signaling problem: the peer's candidates never reached this device
-Call setup timed out after 30 s ... The peer never answered	The offer reached no one, or the peer's page stopped responding. The call is ended after 30 seconds instead of staying on "Starting call…"
-Status Call failed	connectionState reached failed; the event log has the reason
-Badge Connection: checking…	The call has started and ICE is still trying candidate pairs. The path type is only known once the call connects
-Badge Connection: no path found	ICE tried every candidate pair and none worked, so the call never had a path. Read the ICE failed line in the event log
+Make sure the two devices really are on different networks. If both are on
+the same Wi-Fi they connect with host candidates and you learn nothing about
+STUN.
 
-Expect some network pairs (strict NATs, symmetric NAT, some mobile carriers) to fail on STUN alone. Do not treat that as a bug: keep the log lines and the webrtc-internals dump for the report.
+### Check with webrtc-internals
 
-Troubleshooting
-"Signaling server unreachable" on device B: the tunnel is not running, or it points at the wrong port. It must point at the port the server prints (8081 by default). Restarting the tunnel gives a new address, so open the new one on both devices.
-Port already in use: choose another port and point the tunnel at it. PowerShell: $env:PORT=8082; npm start. macOS/Linux: PORT=8082 npm start.
-Windows firewall prompt when the server starts: allow Node.js on private networks.
-No sound on a phone: some mobile browsers block autoplay. The event log shows Remote audio blocked. Tap the page and press Start/End call again.
-Start Call is greyed out after waiting in the room: tunnels close WebSockets that carry no traffic (Cloudflare quick tunnels after about 100 seconds), and the server then tells the other device its peer left. The server now pings every client every 25 seconds to keep the connection open, and drops a client that stops answering (for example a phone whose screen locked) within about 50 seconds. If it still happens, the device was disconnected: press Join again on it.
-Mic permission blocked: the page must be opened over the https:// tunnel address or http://localhost, never a plain http:// LAN address.
-The Connection badge does not change: the client finds the badge by its "Connection:" text. If you changed that text in index.html, restore it.
-Only the server and client from this repo are needed; the old npx http-server client -p 3000 flow still works if you want it.
-Run the automated tests
+Open `chrome://webrtc-internals` (Edge: `edge://webrtc-internals`) in a
+separate tab of the same browser before you press Start Call, on the device
+you are testing from. Each browser only shows its own connections.
 
-The signaling tests are unchanged and still run from the server directory:
+- Expand the peer connection. The event log lists `icegatheringstatechange`,
+  `iceconnectionstatechange` and every `icecandidate` with its type.
+- The ICE candidate grid shows every candidate pair that was tried (local and
+  remote address and type) and its state: succeeded or failed. The nominated
+  pair is the one carrying the audio.
+- The statistics graphs show the live candidate-pair and audio statistics
+  (round-trip time, bytes sent and received, packets lost).
+- **Create dump** saves everything as a file you can attach to the report.
 
-sh
+### Reading the result
+
+| What you see | What it means |
+| --- | --- |
+| Badge **Direct (host)** | Both peers are on the same network or machine. Not a STUN test |
+| Badge **STUN (srflx)** | The call connected through NAT using STUN. STUN works for this pair of networks |
+| Badge **Direct (prflx)** | A direct path where one address was learned during connectivity checks. Check the other device's badge and the `Candidates seen` line: if the peers are on different networks this is still NAT traversal, on one network it is not |
+| Badge **Connection: checking…** | The call has started and ICE is still trying candidate pairs. The path type is only known once the call connects |
+| Badge **Connection: no path found** | ICE tried every candidate pair and none worked, so the call never had a path. Read the `ICE failed` line in the event log |
+| `Local candidates: host 1, srflx 0` and a warning | No srflx candidate: the STUN server was unreachable (UDP is blocked on that network, for example some campus or office networks) |
+| `ICE failed ... Both sides found public (srflx) addresses but the direct path still failed` | STUN worked but the NATs did not allow a direct path (symmetric or carrier-grade NAT). TURN is needed. This is the result that justifies the TURN phase |
+| `ICE failed ... No candidates arrived from the peer` | A signaling problem: the peer's candidates never reached this device |
+| `Call setup timed out after 30 s ... The peer never answered` | The offer reached no one, or the peer's page stopped responding. The call is ended after 30 seconds instead of staying on "Starting call…" |
+| Status **Call failed** | `connectionState` reached `failed`; the event log has the reason |
+
+Expect some network pairs (strict NATs, symmetric NAT, some mobile carriers)
+to fail on STUN alone. Do not treat that as a bug: keep the log lines and the
+webrtc-internals dump for the report.
+
+### Troubleshooting
+
+- **"Signaling server unreachable" on device B:** the tunnel is not running,
+  or it points at the wrong port. It must point at the port the server prints
+  (8081 by default). Restarting the tunnel gives a new address, so open the
+  new one on both devices.
+- **Port already in use:** choose another port and point the tunnel at it.
+  PowerShell: `$env:PORT=8082; npm start`. macOS/Linux: `PORT=8082 npm start`.
+- **Windows firewall prompt when the server starts:** allow Node.js on private
+  networks.
+- **No sound on a phone:** some mobile browsers block autoplay. The event log
+  shows `Remote audio blocked`. Tap the page and press Start/End Call again.
+- **Start Call is greyed out after waiting in the room:** tunnels close
+  WebSockets that carry no traffic (Cloudflare quick tunnels after about 100
+  seconds), and the server then tells the other device its peer left. The
+  server pings every client every 25 seconds to keep the connection open, and
+  drops a client that stops answering (for example a phone whose screen
+  locked) within about 50 seconds. If it still happens, the device was
+  disconnected: press **Join** again on it.
+- **Mic permission blocked:** the page must be opened over the `https://`
+  tunnel address or `http://localhost`, never a plain `http://` LAN address.
+- **The Connection badge does not change:** the client finds the badge by its
+  "Connection:" text. If you changed that text in `index.html`, restore it.
+
+Only the server and client from this repo are needed; the old
+`npx http-server client -p 3000` flow still works if you want it.
+
+### Run the automated tests
+
+The signaling tests run from the `server` directory:
+
+```sh
 npm test
+```
+
+## Phase 7: Call controls and connection-state handling
+
+Phase 7 completes the call controls and records the call setup time, the
+first metric for the evaluation.
+
+| Control | What it does |
+| --- | --- |
+| **Start Call / End Call** | Starts a call when the peer is in the room. End Call closes the peer connection, sends `hangup` so the peer ends at once, and resets the call UI. The microphone stays on while you are in the room, so the next call can start straight away; **Leave** releases it |
+| **Mute / Unmute** | Turns the local audio track off and on (`track.enabled`). Works before and during a call; the peer's avatar stops glowing when you are muted |
+| **Leave** | Leaves the room. A call in progress ends on both sides |
+
+### Status text
+
+The status badge shows every `RTCPeerConnection.connectionState` as text:
+
+| `connectionState` | Status badge |
+| --- | --- |
+| `new` | Starting call… |
+| `connecting` | Connecting call… |
+| `connected` | In call |
+| `disconnected` | Connection interrupted |
+| `failed` | Call failed |
+| `closed` | Call ended |
+
+While connected, the Peer tile shows the call duration, for example
+`In call · 01:23`. When the call ends, the event log records
+`Call duration: 01:23`.
+
+### Call setup time
+
+The setup time is measured with `performance.now()`:
+
+- **Caller:** from just before `createOffer()` until `connectionState`
+  first becomes `connected`.
+- **Callee:** from the moment the offer arrives until `connected`.
+
+The callee's time is shorter because it does not include the offer's trip
+through the signaling server. Both values are shown in the **Setup time**
+tile in Call stats (hover for which role was measured) and logged as, for
+example, `Call setup time: 240 ms (caller, from offer created to connected)`.
+The last value stays on screen after the call ends so you can record it. A
+reconnect later in the same call does not change it.
+
+### Test Phase 7
+
+1. Start the server (`npm start` in `server`) and open
+   `http://localhost:8081` in two tabs. Join the same room in both.
+2. Press **Start Call** in one tab. The Setup time tile shows
+   `measuring…`, then a value in ms in both tabs. The caller's value is
+   larger.
+3. Check that the Peer tile counts up: `In call · 00:01`, `00:02`, …
+4. Press **Mute** and **Unmute** during the call.
+5. Press **End Call** in the other tab. Both tabs return to "Peer in room",
+   the log shows `Call duration`, and the setup time stays visible.
+6. Start a call from the other tab. The roles swap: the tab that pressed
+   Start Call is now the caller.
+7. During a call, press **Leave** in one tab. The other tab logs
+   `Call ended: peer left`.
+
+For the report, repeat step 2 several times on each network setup (same
+machine, same LAN, across networks once TURN works) and record the caller's
+setup time each time.

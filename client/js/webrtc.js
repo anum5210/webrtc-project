@@ -68,6 +68,10 @@ function formatCounts(counts) {
 //   is connected (see getSelectedPair in stats.js).
 // - A call that is not connected after SETUP_TIMEOUT_MS is reported to
 //   onStateChange as 'failed', with the same diagnosis as an ICE failure.
+//
+// Phase 7: setupTimeMs is the call setup time, from the moment the offer was
+// created (caller) or received (callee) until connectionState first became
+// "connected". role says which of the two this peer was.
 export class CallSession {
   constructor({
     localStream,
@@ -90,6 +94,9 @@ export class CallSession {
     this.announced = false;
     this.diagnosed = false;
     this.closed = false;
+    this.role = null;
+    this.setupStartedAt = null;
+    this.setupTimeMs = null;
     this.setupTimer = setTimeout(() => this.setupTimedOut(), SETUP_TIMEOUT_MS);
 
     this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
@@ -130,6 +137,12 @@ export class CallSession {
       if (state === 'connected' || state === 'failed') clearTimeout(this.setupTimer);
       if (state === 'connected') {
         this.log(`Connected ${this.elapsed()} after the call started`);
+        // Only the first connection counts; a later reconnect is not setup.
+        if (this.setupTimeMs === null) {
+          this.setupTimeMs = Math.round(performance.now() - (this.setupStartedAt ?? this.startedAt));
+          const from = this.role === 'callee' ? 'offer received' : 'offer created';
+          this.log(`Call setup time: ${this.setupTimeMs} ms (${this.role ?? 'caller'}, from ${from} to connected)`);
+        }
         this.reportConnectionType();
       }
       // Explain a failure before onStateChange tears the call down.
@@ -179,6 +192,8 @@ export class CallSession {
     // signalingState stays "stable" until setLocalDescription finishes, so
     // this flag is what tells handleOffer that our own offer is in progress.
     this.makingOffer = true;
+    this.role = 'caller';
+    this.setupStartedAt = performance.now();
     try {
       const offer = await this.pc.createOffer();
       await this.pc.setLocalDescription(offer);
@@ -191,8 +206,13 @@ export class CallSession {
   // Returns false if the offer was ignored because of glare.
   async handleOffer(sdp) {
     this.announce();
+    const receivedAt = performance.now();
     const collision = this.makingOffer || this.pc.signalingState !== 'stable';
     if (collision && !this.polite) return false;
+    // We answer this offer, so we are the callee, even if we had started an
+    // offer of our own that is now being rolled back.
+    this.role = 'callee';
+    this.setupStartedAt = receivedAt;
     // On collision the polite peer's own offer is rolled back implicitly by
     // setRemoteDescription (supported in Chrome, Edge, Firefox and Safari).
     await this.pc.setRemoteDescription({ type: 'offer', sdp });
