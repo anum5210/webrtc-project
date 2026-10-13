@@ -62,3 +62,80 @@ npm start
 
 The server listens on port `8080` by default. Set the `PORT` environment
 variable to use a different port.
+
+## Phase 3: Client UI and microphone access
+
+The browser client is in `client/`. It lets you enter a room ID, join the
+room through the signaling server, and check that your microphone works.
+
+| File | Purpose |
+| --- | --- |
+| `client/index.html` | Page layout: room input, Join/Leave, Start Call, Mute, status and connection-type badges, chat box, stats panel, event log |
+| `client/style.css` | Styles (light and dark mode) |
+| `client/js/main.js` | UI wiring: join/leave flow, mute, status updates |
+| `client/js/signaling.js` | `SignalingClient`, a WebSocket wrapper that emits one event per server message type |
+| `client/js/webrtc.js` | Microphone capture with `getUserMedia` and the live mic level meter |
+| `client/js/config.js` | Signaling URL and audio constraints |
+
+What works in this phase:
+
+- **Join** asks for microphone permission (echo cancellation and noise
+  suppression on), connects to the signaling server, and joins the room.
+  The level meter moves when you speak.
+- The status badge and room info show whether you are waiting for a peer or
+  the peer is in the room. They update on `joined`, `peer-joined`,
+  `peer-left`, `full`, and when the server disconnects.
+- **Mute** turns the local audio track off and on. The meter drops to zero
+  while muted.
+- **Leave** sends `leave`, stops the microphone, and resets the UI.
+- If the room already has two peers, the client shows "Room is full" and
+  releases the microphone.
+- The dice button fills in a random room ID. Once you have joined, **Copy
+  invite link** copies a URL with `?room=<id>`, and opening that URL fills in
+  the room ID automatically.
+
+Start Call, chat, the connection-type badge, and the stats panel are shown
+but stay inactive until later phases
+
+### Run the client
+
+`getUserMedia` only works on HTTPS or `localhost`, and the client uses ES
+modules, so you must serve the `client` folder over HTTP. Opening
+`index.html` directly from disk will not work.
+
+1. Start the signaling server in one terminal:
+
+   ```sh
+   cd server
+   npm start
+   ```
+
+2. Serve the client from the repository root in a second terminal:
+
+   ```sh
+   npx http-server client -p 3000 -c-1
+   ```
+
+   Any static file server works, for example
+   `python -m http.server 3000 --directory client`.
+
+3. Open `http://localhost:3000`. Use `localhost`, not `127.0.0.1` or a LAN
+   IP, so the browser allows microphone access.
+
+The client connects to `ws://<page host>:8080` by default. To use a different
+signaling server, add `?signal=ws://host:port` to the page URL.
+
+### Test Phase 3
+
+1. Open `http://localhost:3000` in two tabs.
+2. In the first tab, enter `abc123`, press **Join**, and allow the
+   microphone. The meter should move when you speak and the status should
+   say "Waiting for peer".
+3. Join `abc123` in the second tab. Both tabs should now say "Peer in room".
+4. Press **Mute** and check that the meter drops to zero and the label says
+   "Muted".
+5. Open a third tab and join `abc123`. It should show "Room is full".
+6. Press **Leave** in one tab. The other tab should go back to "Waiting for
+   peer".
+7. Stop the signaling server. Joined tabs should show "Disconnected from
+   server".
