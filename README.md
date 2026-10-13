@@ -26,7 +26,7 @@ npm install
 ## Phase 2: WebSocket signaling server
 
 The signaling server lets two clients in the same room exchange WebRTC
-connection setup messages. It listens on port `8080` by default and supports
+connection setup messages. It listens on port `8081` by default and supports
 these JSON messages:
 
 - Send `{"type":"join","room":"abc123"}` to join a room. The server replies
@@ -60,7 +60,8 @@ From the `server` directory, start the WebSocket signaling server:
 npm start
 ```
 
-The server listens on port `8080` by default. Set the `PORT` environment
+The server listens on port `8081` by default (8080 is often taken by other
+software, such as Oracle Database). Set the `PORT` environment
 variable to use a different port.
 
 ## Phase 3: Client UI and microphone access
@@ -122,7 +123,7 @@ modules, so you must serve the `client` folder over HTTP. Opening
 3. Open `http://localhost:3000`. Use `localhost`, not `127.0.0.1` or a LAN
    IP, so the browser allows microphone access.
 
-The client connects to `ws://<page host>:8080` by default. To use a different
+The client connects to `ws://<page host>:8081` by default. To use a different
 signaling server, add `?signal=ws://host:port` to the page URL.
 
 ### Test Phase 3
@@ -216,7 +217,7 @@ Each browser gathers candidates, which are possible addresses where it could rec
 Candidate type	Where it comes from	Meaning
 host	The device's own network interface	Works on the same machine or LAN only
 srflx	A STUN server	The public address the STUN server saw (server reflexive). Lets two peers behind ordinary NATs connect directly
-prflx	The other peer, during connectivity checks	A public address discovered while testing pairs (peer reflexive). Also the result of NAT traversal
+prflx	The other peer, during connectivity checks	An address learned from the peer's connectivity checks instead of through signaling (peer reflexive). It can be a NAT mapping, but it also appears on a LAN when a candidate arrives late, so it does not prove STUN was needed
 relay	A TURN server	The media is relayed through the server. Not used until the TURN phase
 
 STUN only tells a device its own public address. It never carries audio. If a NAT gives a different public port for every destination (a symmetric NAT, also common behind carrier-grade NAT on mobile networks) the address STUN found is useless to the other peer, and the call fails. That is the reason the project needs TURN in a later phase.
@@ -248,7 +249,7 @@ Selected path: srflx 203.0.113.7:54321 ↔ srflx 198.51.100.20:61234 (udp, RTT 6
 Notes:
 
 host addresses usually appear as random names ending in .local. Browsers hide the real LAN address with mDNS for privacy. This is normal.
-The Connection: badge shows the type of the path the call actually uses: Direct (host), STUN (srflx), STUN (prflx) or TURN (relay). Hover over it to see both endpoints.
+The Connection: badge shows the type of the path the call actually uses: Direct (host), Direct (prflx), STUN (srflx) or TURN (relay). The two peers can show different badges for the same call, because each one reports its own side of the selected pair. Hover over it to see both endpoints.
 A message such as ICE server error 701 ... means one STUN request got no answer. If the call still connects it can be ignored (it often refers to an IPv6 address).
 Run it on one computer (quick check)
 sh
@@ -256,7 +257,7 @@ cd server
 npm install        # first time only
 npm start
 
-Open http://localhost:8080 in two tabs, join the same room, and press Start Call. The badge shows Direct (host) because both tabs are on the same machine. This confirms the code works, but it does not test STUN.
+Open http://localhost:8081 in two tabs, join the same room, and press Start Call. The badge shows Direct (host) because both tabs are on the same machine. This confirms the code works, but it does not test STUN.
 
 Test across two networks
 
@@ -266,20 +267,20 @@ Start the server on device A (the laptop on home Wi-Fi):
 sh
    cd server
    npm start
-In a second terminal on device A, start a tunnel to port 8080. Use one of these: Cloudflare Tunnel (no account needed):
+In a second terminal on device A, start a tunnel to port 8081. Use one of these: Cloudflare Tunnel (no account needed):
 sh
    # install once: Windows  winget install --id Cloudflare.cloudflared
    #               macOS    brew install cloudflared
-   cloudflared tunnel --url http://localhost:8080
+   cloudflared tunnel --url http://localhost:8081
 
 ngrok (free account and auth token needed):
 
 sh
-   ngrok http 8080
+   ngrok http 8081
 
 The tunnel prints an address like https://random-words.trycloudflare.com. It changes every time you restart the tunnel.
 
-On device A, open the https://... tunnel address (or http://localhost:8080), enter a room ID such as abc123, press Join, and allow the microphone. Open the browser console (F12).
+On device A, open the https://... tunnel address (or http://localhost:8081), enter a room ID such as abc123, press Join, and allow the microphone. Open the browser console (F12).
 On device B (on the other network), open the same https://... address, join the same room, and allow the microphone.
 On device A press Start Call. Wait up to about 30 seconds: a failing call is only declared failed after the browser has tried every candidate pair.
 Use headphones on both devices to avoid feedback. Speak on each side and check the other side hears you.
@@ -298,19 +299,24 @@ Create dump saves everything as a file you can attach to the report.
 Reading the result
 What you see	What it means
 Badge Direct (host)	Both peers are on the same network or machine. Not a STUN test
-Badge STUN (srflx) or STUN (prflx)	The call connected through NAT using STUN. STUN works for this pair of networks
+Badge STUN (srflx)	The call connected through NAT using STUN. STUN works for this pair of networks
+Badge Direct (prflx)	A direct path where one address was learned during connectivity checks. Check the other device's badge and the Candidates seen line: if the peers are on different networks this is still NAT traversal, on one network it is not
 Local candidates: host 1, srflx 0 and a warning	No srflx candidate: the STUN server was unreachable (UDP is blocked on that network, for example some campus or office networks)
 ICE failed ... Both sides found public (srflx) addresses but the direct path still failed	STUN worked but the NATs did not allow a direct path (symmetric or carrier-grade NAT). TURN is needed. This is the result that justifies the TURN phase
 ICE failed ... No candidates arrived from the peer	A signaling problem: the peer's candidates never reached this device
+Call setup timed out after 30 s ... The peer never answered	The offer reached no one, or the peer's page stopped responding. The call is ended after 30 seconds instead of staying on "Starting call…"
 Status Call failed	connectionState reached failed; the event log has the reason
+Badge Connection: checking…	The call has started and ICE is still trying candidate pairs. The path type is only known once the call connects
+Badge Connection: no path found	ICE tried every candidate pair and none worked, so the call never had a path. Read the ICE failed line in the event log
 
 Expect some network pairs (strict NATs, symmetric NAT, some mobile carriers) to fail on STUN alone. Do not treat that as a bug: keep the log lines and the webrtc-internals dump for the report.
 
 Troubleshooting
-"Signaling server unreachable" on device B: the tunnel is not running, or it points at the wrong port. It must point at the port the server prints (8080 by default). Restarting the tunnel gives a new address, so open the new one on both devices.
-Port already in use: choose another port and point the tunnel at it. PowerShell: $env:PORT=8081; npm start. macOS/Linux: PORT=8081 npm start.
+"Signaling server unreachable" on device B: the tunnel is not running, or it points at the wrong port. It must point at the port the server prints (8081 by default). Restarting the tunnel gives a new address, so open the new one on both devices.
+Port already in use: choose another port and point the tunnel at it. PowerShell: $env:PORT=8082; npm start. macOS/Linux: PORT=8082 npm start.
 Windows firewall prompt when the server starts: allow Node.js on private networks.
 No sound on a phone: some mobile browsers block autoplay. The event log shows Remote audio blocked. Tap the page and press Start/End call again.
+Start Call is greyed out after waiting in the room: tunnels close WebSockets that carry no traffic (Cloudflare quick tunnels after about 100 seconds), and the server then tells the other device its peer left. The server now pings every client every 25 seconds to keep the connection open, and drops a client that stops answering (for example a phone whose screen locked) within about 50 seconds. If it still happens, the device was disconnected: press Join again on it.
 Mic permission blocked: the page must be opened over the https:// tunnel address or http://localhost, never a plain http:// LAN address.
 The Connection badge does not change: the client finds the badge by its "Connection:" text. If you changed that text in index.html, restore it.
 Only the server and client from this repo are needed; the old npx http-server client -p 3000 flow still works if you want it.

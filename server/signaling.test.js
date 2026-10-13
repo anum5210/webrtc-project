@@ -98,3 +98,31 @@ test('invalid JSON receives an error without disconnecting the client', async (t
   });
   assert.equal(client.readyState, WebSocket.OPEN);
 });
+
+test('heartbeat keeps responsive clients and drops ones that stop answering pings', async (t) => {
+  const server = createSignalingServer(0, { heartbeatMs: 50 });
+  await once(server, 'listening');
+  t.after(() => closeServer(server));
+  const port = server.address().port;
+  const alive = await connect(port);
+  const silent = new WebSocket(`ws://127.0.0.1:${port}`, { autoPong: false });
+  await once(silent, 'open');
+
+  const aliveJoined = nextMessage(alive);
+  send(alive, { type: 'join', room: 'hb' });
+  await aliveJoined;
+  const peerJoined = nextMessage(alive);
+  const silentJoined = nextMessage(silent);
+  send(silent, { type: 'join', room: 'hb' });
+  await silentJoined;
+  await peerJoined;
+
+  // The silent client misses a ping and is terminated; its peer is told.
+  const peerLeft = nextMessage(alive);
+  await once(silent, 'close');
+  assert.deepEqual(await peerLeft, { type: 'peer-left' });
+
+  // Several more intervals pass and the responsive client is still connected.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(alive.readyState, WebSocket.OPEN);
+});

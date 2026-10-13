@@ -193,7 +193,12 @@ function createCall() {
       log(`Connection state: ${connectionState}`, connectionState === 'failed');
       if (connectionState === 'failed' || connectionState === 'closed') {
         endCall(connectionState === 'failed' ? 'Call failed' : 'Call ended');
-        if (connectionState === 'failed') setStatus('Call failed', 'error');
+        if (connectionState === 'failed') {
+          setStatus('Call failed', 'error');
+          // No candidate pair was ever selected, so there is no path type to
+          // show. Say so until the next call starts.
+          setConnectionBadge('Connection: no path found', 'ICE tried every candidate pair and none worked. See the event log for the reason.', 'failed');
+        }
         return;
       }
       setStatus(...CALL_STATUS[connectionState]);
@@ -208,6 +213,9 @@ function createCall() {
   });
   state.call = session;
   state.callState = 'new';
+  // The path type is only known once connected; until then ICE is still
+  // trying candidate pairs.
+  setConnectionBadge('Connection: checking…');
   render();
   return session;
 }

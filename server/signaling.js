@@ -74,9 +74,16 @@ function createStaticHandler(rootDir) {
   };
 }
 
+// Proxies and tunnels close WebSockets that carry no traffic for a while
+// (Cloudflare quick tunnels after about 100 seconds), which made an idle peer
+// "leave" its room. The server pings every client at this interval; browsers
+// answer with a pong automatically. A client that misses a whole interval is
+// terminated, so a phone that went to sleep does not keep its place in a room.
+const HEARTBEAT_INTERVAL_MS = 25000;
+
 // With no options this behaves exactly as before (WebSocket only). With
 // { staticDir } it also serves that folder over HTTP on the same port.
-function createSignalingServer(port = 8081, { staticDir } = {}) {
+function createSignalingServer(port = 8081, { staticDir, heartbeatMs = HEARTBEAT_INTERVAL_MS } = {}) {
   let wss;
   if (staticDir) {
     const httpServer = http.createServer(createStaticHandler(staticDir));
@@ -120,7 +127,25 @@ function createSignalingServer(port = 8081, { staticDir } = {}) {
     }
   }
 
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (!client.isAlive) {
+        client.terminate(); // fires 'close', which runs leaveRoom
+        continue;
+      }
+      client.isAlive = false;
+      client.ping();
+    }
+  }, heartbeatMs);
+  heartbeat.unref();
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', (ws) => {
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
     ws.on('message', (raw) => {
       let message;
       try {
@@ -219,7 +244,7 @@ function createSignalingServer(port = 8081, { staticDir } = {}) {
 }
 
 if (require.main === module) {
-  const port = Number(process.env.PORT || 8080);
+  const port = Number(process.env.PORT || 8081);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error('PORT must be an integer between 0 and 65535.');
   }

@@ -42,6 +42,11 @@ export function watchAudioLevel(stream, onLevel) {
   };
 }
 
+// Chrome never declares a call failed if it has no candidate pairs to try (for
+// example when the peer never answers or no candidates arrive), so the call
+// would sit in "connecting" forever. After this long it is ended as failed.
+export const SETUP_TIMEOUT_MS = 30000;
+
 const emptyCounts = () => ({ host: 0, srflx: 0, prflx: 0, relay: 0 });
 
 function formatCounts(counts) {
@@ -61,6 +66,8 @@ function formatCounts(counts) {
 //   only), 'info' or 'error'.
 // - onConnectionType(pair) receives the selected candidate pair once the call
 //   is connected (see getSelectedPair in stats.js).
+// - A call that is not connected after SETUP_TIMEOUT_MS is reported to
+//   onStateChange as 'failed', with the same diagnosis as an ICE failure.
 export class CallSession {
   constructor({
     localStream,
@@ -73,6 +80,7 @@ export class CallSession {
   }) {
     this.polite = polite;
     this.onSignal = onSignal;
+    this.onStateChange = onStateChange;
     this.onLog = onLog;
     this.onConnectionType = onConnectionType;
     this.pendingCandidates = [];
@@ -82,6 +90,7 @@ export class CallSession {
     this.announced = false;
     this.diagnosed = false;
     this.closed = false;
+    this.setupTimer = setTimeout(() => this.setupTimedOut(), SETUP_TIMEOUT_MS);
 
     this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     localStream.getTracks().forEach((track) => this.pc.addTrack(track, localStream));
@@ -118,6 +127,7 @@ export class CallSession {
 
     this.pc.onconnectionstatechange = () => {
       const state = this.pc.connectionState;
+      if (state === 'connected' || state === 'failed') clearTimeout(this.setupTimer);
       if (state === 'connected') {
         this.log(`Connected ${this.elapsed()} after the call started`);
         this.reportConnectionType();
@@ -250,6 +260,17 @@ export class CallSession {
     if (attempt < 4) setTimeout(() => this.reportConnectionType(attempt + 1), 500);
   }
 
+  setupTimedOut() {
+    if (this.closed || this.pc.connectionState === 'connected') return;
+    this.log(
+      `Call setup timed out after ${SETUP_TIMEOUT_MS / 1000} s `
+      + `(signaling: ${this.pc.signalingState}, ICE: ${this.pc.iceConnectionState})`,
+      'error',
+    );
+    this.diagnoseFailure();
+    this.onStateChange('failed');
+  }
+
   // Explains why ICE failed, using the candidate counts from both sides.
   diagnoseFailure() {
     if (this.diagnosed) return;
@@ -259,7 +280,9 @@ export class CallSession {
     const remote = this.remoteCounts;
     const remoteTotal = remote.host + remote.srflx + remote.prflx + remote.relay;
     let reason;
-    if (remoteTotal === 0) {
+    if (!this.pc.remoteDescription) {
+      reason = 'The peer never answered (no SDP answer arrived). Check that the peer is still in the room and its signaling connection is up.';
+    } else if (remoteTotal === 0) {
       reason = 'No candidates arrived from the peer, so check the signaling connection.';
     } else if (local.srflx === 0) {
       reason = 'This device found no srflx candidate: the STUN server was unreachable (UDP is probably blocked on this network).';
@@ -277,6 +300,7 @@ export class CallSession {
 
   close() {
     this.closed = true;
+    clearTimeout(this.setupTimer);
     this.pc.ontrack = null;
     this.pc.onicecandidate = null;
     this.pc.onicecandidateerror = null;

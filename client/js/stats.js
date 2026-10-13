@@ -5,8 +5,11 @@
 // Candidate types, as WebRTC reports them:
 //   host  - an address on the device itself (same machine or same LAN)
 //   srflx - "server reflexive": the public address a STUN server saw
-//   prflx - "peer reflexive": a public address the other peer discovered
-//           while running connectivity checks (also a result of NAT traversal)
+//   prflx - "peer reflexive": an address learned from the other peer's
+//           connectivity checks instead of through signaling. It can be a NAT
+//           mapping, but it also appears on a LAN when a candidate arrives
+//           late, so on its own it does not prove that STUN was needed.
+//           The two peers can therefore show different badges for one call.
 //   relay - an address on a TURN server; the media is relayed through it
 
 export const CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay'];
@@ -15,7 +18,7 @@ export const CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay'];
 export const CONNECTION_LABELS = {
   host: 'Direct (host)',
   srflx: 'STUN (srflx)',
-  prflx: 'STUN (prflx)',
+  prflx: 'Direct (prflx)',
   relay: 'TURN (relay)',
 };
 
@@ -79,7 +82,8 @@ export async function getSelectedPair(pc) {
 }
 
 // Reduces a selected pair to one word: relay if either end is a TURN relay,
-// otherwise srflx/prflx if NAT traversal was involved, otherwise host.
+// otherwise srflx if a STUN-discovered address is used, otherwise prflx or host
+// (both direct paths).
 export function connectionKind(pair) {
   const types = [pair.localType, pair.remoteType];
   if (types.includes('relay')) return 'relay';

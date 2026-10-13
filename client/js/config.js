@@ -3,16 +3,16 @@
 //
 // - Phase 6 (recommended): the signaling server also serves this page, so the
 //   WebSocket lives on the same host and port as the page. That works on
-//   localhost:8080 and through an HTTPS tunnel (wss:// on the tunnel host).
+//   localhost:8081 and through an HTTPS tunnel (wss:// on the tunnel host).
 // - Phases 3-5: the page was served by a separate static server on port 3000
-//   and the signaling server ran on port 8080.
+//   and the signaling server ran on port 8081.
 const params = new URLSearchParams(window.location.search);
 const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
 
 function defaultSignalingUrl() {
   const { hostname, host, port } = window.location;
-  if (port === '3000') return `${wsProtocol}://${hostname}:8080`;
-  return `${wsProtocol}://${host || 'localhost:8080'}`;
+  if (port === '3000') return `${wsProtocol}://${hostname}:8081`;
+  return `${wsProtocol}://${host || 'localhost:8081'}`;
 }
 
 export const SIGNALING_URL = params.get('signal') || defaultSignalingUrl();
