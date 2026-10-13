@@ -1,1 +1,17 @@
-{}
+{
+  "name": "server",
+  "version": "1.0.0",
+  "description": "",
+  "main": "signaling.js",
+  "scripts": {
+    "start": "node signaling.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "ws": "^8.22.0"
+  }
+}
