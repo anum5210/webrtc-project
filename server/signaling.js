@@ -1,9 +1,98 @@
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const MAX_ROOM_ID_LENGTH = 128;
 
-function createSignalingServer(port = 8080) {
-  const wss = new WebSocketServer({ port });
+// Content types for the client files. ES modules only load if .js is served
+// as JavaScript.
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+};
+
+// Minimal static file handler for the client/ folder (Phase 6). Serving the
+// page and the WebSocket from one port means a single HTTPS tunnel is enough
+// to test from another network.
+function createStaticHandler(rootDir) {
+  const root = path.resolve(rootDir);
+
+  return (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD' });
+      res.end();
+      return;
+    }
+
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad request');
+      return;
+    }
+    if (pathname.includes('\0')) {
+      res.writeHead(400);
+      res.end('Bad request');
+      return;
+    }
+    if (pathname.endsWith('/')) pathname += 'index.html';
+
+    // path.join resolves any "..", so this also blocks path traversal.
+    const filePath = path.join(root, pathname);
+    if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    fs.stat(filePath, (error, stats) => {
+      if (error || !stats.isFile()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
+        'Content-Length': stats.size,
+        'Cache-Control': 'no-cache',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+    });
+  };
+}
+
+// With no options this behaves exactly as before (WebSocket only). With
+// { staticDir } it also serves that folder over HTTP on the same port.
+function createSignalingServer(port = 8081, { staticDir } = {}) {
+  let wss;
+  if (staticDir) {
+    const httpServer = http.createServer(createStaticHandler(staticDir));
+    wss = new WebSocketServer({ server: httpServer });
+    httpServer.listen(port);
+
+    // ws does not close an HTTP server it was given, so do it here.
+    const closeWss = wss.close.bind(wss);
+    wss.close = (callback) => {
+      for (const client of wss.clients) client.terminate();
+      closeWss(() => httpServer.close(callback));
+    };
+  } else {
+    wss = new WebSocketServer({ port });
+  }
+
   const rooms = new Map();
   const roomByClient = new WeakMap();
 
@@ -135,9 +224,15 @@ if (require.main === module) {
     throw new Error('PORT must be an integer between 0 and 65535.');
   }
 
-  const wss = createSignalingServer(port);
+  // Serve ../client on the same port unless SERVE_CLIENT=false.
+  const clientDir = path.resolve(__dirname, '..', 'client');
+  const serveClient = process.env.SERVE_CLIENT !== 'false' && fs.existsSync(clientDir);
+
+  const wss = createSignalingServer(port, serveClient ? { staticDir: clientDir } : {});
   wss.on('listening', () => {
-    console.log(`WebSocket signaling server listening on port ${wss.address().port}`);
+    const listeningPort = wss.address().port;
+    console.log(`WebSocket signaling server listening on port ${listeningPort}`);
+    if (serveClient) console.log(`Client served at http://localhost:${listeningPort}`);
   });
   wss.on('error', (error) => {
     console.error('WebSocket signaling server error:', error);

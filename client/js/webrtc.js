@@ -1,4 +1,5 @@
 import { AUDIO_CONSTRAINTS, ICE_SERVERS } from './config.js';
+import { getSelectedPair, parseCandidate } from './stats.js';
 
 export async function getLocalAudio() {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -41,30 +42,130 @@ export function watchAudioLevel(stream, onLevel) {
   };
 }
 
+const emptyCounts = () => ({ host: 0, srflx: 0, prflx: 0, relay: 0 });
+
+function formatCounts(counts) {
+  const prflx = counts.prflx ? `, prflx ${counts.prflx}` : '';
+  return `host ${counts.host}, srflx ${counts.srflx}${prflx}, relay ${counts.relay}`;
+}
+
 // One call with the other peer in the room. The caller runs start(), the
 // callee feeds the received offer into handleOffer(). Outgoing SDP and ICE
 // candidates go through onSignal, which main.js forwards to the server.
 //
 // "polite" decides who backs off when both peers send an offer at the same
 // time (glare): the polite peer drops its own offer and answers instead.
+//
+// Phase 6 additions:
+// - onLog(text, level) receives ICE diagnostics. level is 'debug' (console
+//   only), 'info' or 'error'.
+// - onConnectionType(pair) receives the selected candidate pair once the call
+//   is connected (see getSelectedPair in stats.js).
 export class CallSession {
-  constructor({ localStream, polite, onSignal, onRemoteStream, onStateChange }) {
+  constructor({
+    localStream,
+    polite,
+    onSignal,
+    onRemoteStream,
+    onStateChange,
+    onLog = () => {},
+    onConnectionType = () => {},
+  }) {
     this.polite = polite;
     this.onSignal = onSignal;
+    this.onLog = onLog;
+    this.onConnectionType = onConnectionType;
     this.pendingCandidates = [];
+    this.localCounts = emptyCounts();
+    this.remoteCounts = emptyCounts();
+    this.startedAt = performance.now();
+    this.announced = false;
+    this.diagnosed = false;
+    this.closed = false;
 
     this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     localStream.getTracks().forEach((track) => this.pc.addTrack(track, localStream));
 
     this.pc.ontrack = (event) => onRemoteStream(event.streams[0]);
+
     this.pc.onicecandidate = (event) => {
       // A null candidate means gathering finished; the server only relays real ones.
-      if (event.candidate) onSignal({ type: 'candidate', candidate: event.candidate.toJSON() });
+      if (!event.candidate) return;
+      this.noteCandidate('local', event.candidate);
+      onSignal({ type: 'candidate', candidate: event.candidate.toJSON() });
     };
-    this.pc.onconnectionstatechange = () => onStateChange(this.pc.connectionState);
+
+    // Fired when a STUN/TURN server cannot be reached. Browsers also report
+    // this for IPv6 or unreachable interfaces even when the call still works,
+    // so it is information, not necessarily a failure.
+    this.pc.onicecandidateerror = (event) => {
+      this.log(
+        `ICE server error ${event.errorCode} for ${event.url || 'a local address'}: ${event.errorText || 'no details'}`,
+      );
+    };
+
+    this.pc.onicegatheringstatechange = () => {
+      const state = this.pc.iceGatheringState;
+      this.log(`ICE gathering state: ${state} (${this.elapsed()})`);
+      if (state === 'complete') this.summariseLocalCandidates();
+    };
+
+    this.pc.oniceconnectionstatechange = () => {
+      const state = this.pc.iceConnectionState;
+      this.log(`ICE connection state: ${state} (${this.elapsed()})`, state === 'failed' ? 'error' : 'info');
+      if (state === 'failed') this.diagnoseFailure();
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      const state = this.pc.connectionState;
+      if (state === 'connected') {
+        this.log(`Connected ${this.elapsed()} after the call started`);
+        this.reportConnectionType();
+      }
+      // Explain a failure before onStateChange tears the call down.
+      if (state === 'failed') this.diagnoseFailure();
+      onStateChange(state);
+    };
+  }
+
+  log(text, level = 'info') {
+    if (!this.closed) this.onLog(text, level);
+  }
+
+  elapsed() {
+    return `+${Math.round(performance.now() - this.startedAt)} ms`;
+  }
+
+  // Logs which ICE servers are in use, once per call.
+  announce() {
+    if (this.announced) return;
+    this.announced = true;
+    const urls = ICE_SERVERS.flatMap((server) => [].concat(server.urls));
+    this.log(`ICE servers: ${urls.join(', ')}`);
+  }
+
+  // Counts a candidate by type and logs it to the console. Local candidates
+  // come from this browser, remote candidates arrive through signaling.
+  noteCandidate(side, candidate) {
+    const info = parseCandidate(candidate);
+    const counts = side === 'local' ? this.localCounts : this.remoteCounts;
+    counts[info.type] = (counts[info.type] ?? 0) + 1;
+    this.log(`${side} ICE candidate: ${info.type} ${info.protocol} ${info.address}:${info.port}`, 'debug');
+  }
+
+  summariseLocalCandidates() {
+    this.log(`Local candidates: ${formatCounts(this.localCounts)}`);
+    if (this.localCounts.srflx === 0) {
+      this.log(
+        'Warning: no srflx candidates. The STUN server was not reachable from this device, '
+        + 'so only addresses on the local network can be offered to the peer.',
+        'error',
+      );
+    }
   }
 
   async start() {
+    this.announce();
     // signalingState stays "stable" until setLocalDescription finishes, so
     // this flag is what tells handleOffer that our own offer is in progress.
     this.makingOffer = true;
@@ -79,6 +180,7 @@ export class CallSession {
 
   // Returns false if the offer was ignored because of glare.
   async handleOffer(sdp) {
+    this.announce();
     const collision = this.makingOffer || this.pc.signalingState !== 'stable';
     if (collision && !this.polite) return false;
     // On collision the polite peer's own offer is rolled back implicitly by
@@ -98,10 +200,14 @@ export class CallSession {
   }
 
   // Candidates can arrive before the remote description is set (the peer
-  // starts sending them right after its offer). Queue those until it is.
+  // starts sending them right after its offer). addIceCandidate would reject
+  // them, so queue those until setRemoteDescription has run.
   async handleCandidate(candidate) {
+    if (!candidate?.candidate) return; // end-of-candidates marker, nothing to add
+    this.noteCandidate('remote', candidate);
     if (!this.pc.remoteDescription) {
       this.pendingCandidates.push(candidate);
+      this.log(`Queued remote candidate (${this.pendingCandidates.length} waiting for the remote description)`, 'debug');
       return;
     }
     await this.addCandidate(candidate);
@@ -110,6 +216,7 @@ export class CallSession {
   async flushCandidates() {
     const queued = this.pendingCandidates;
     this.pendingCandidates = [];
+    if (queued.length) this.log(`Adding ${queued.length} queued remote candidate(s)`, 'debug');
     for (const candidate of queued) {
       await this.addCandidate(candidate);
     }
@@ -125,9 +232,56 @@ export class CallSession {
     }
   }
 
+  // Once connected, ask the browser which candidate pair it picked. The pair
+  // can take a moment to show up in getStats(), so retry a few times.
+  async reportConnectionType(attempt = 0) {
+    if (this.closed) return;
+    try {
+      const pair = await getSelectedPair(this.pc);
+      if (this.closed) return;
+      if (pair) {
+        this.log(`Candidates seen: local (${formatCounts(this.localCounts)}); remote (${formatCounts(this.remoteCounts)})`);
+        this.onConnectionType(pair);
+        return;
+      }
+    } catch (error) {
+      this.log(`Could not read connection statistics: ${error.message}`, 'debug');
+    }
+    if (attempt < 4) setTimeout(() => this.reportConnectionType(attempt + 1), 500);
+  }
+
+  // Explains why ICE failed, using the candidate counts from both sides.
+  diagnoseFailure() {
+    if (this.diagnosed) return;
+    this.diagnosed = true;
+
+    const local = this.localCounts;
+    const remote = this.remoteCounts;
+    const remoteTotal = remote.host + remote.srflx + remote.prflx + remote.relay;
+    let reason;
+    if (remoteTotal === 0) {
+      reason = 'No candidates arrived from the peer, so check the signaling connection.';
+    } else if (local.srflx === 0) {
+      reason = 'This device found no srflx candidate: the STUN server was unreachable (UDP is probably blocked on this network).';
+    } else if (remote.srflx === 0) {
+      reason = 'The peer found no srflx candidate: its STUN server was unreachable (UDP is probably blocked on its network).';
+    } else {
+      reason = 'Both sides found public (srflx) addresses but the direct path still failed. '
+        + 'This points to a symmetric NAT or carrier-grade NAT, which STUN alone cannot traverse. A TURN relay is needed.';
+    }
+    this.log(
+      `ICE failed (${this.elapsed()}). Local: ${formatCounts(local)}. Remote: ${formatCounts(remote)}. ${reason}`,
+      'error',
+    );
+  }
+
   close() {
+    this.closed = true;
     this.pc.ontrack = null;
     this.pc.onicecandidate = null;
+    this.pc.onicecandidateerror = null;
+    this.pc.onicegatheringstatechange = null;
+    this.pc.oniceconnectionstatechange = null;
     this.pc.onconnectionstatechange = null;
     this.pc.close();
   }

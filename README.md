@@ -203,3 +203,120 @@ string, so the client sends `offer.sdp`, not the whole offer object.
 To debug a call in Chrome, open `chrome://webrtc-internals` in another tab.
 It shows the SDP, the ICE candidates, and the connection state of each peer
 connection.
+
+
+Phase 6: ICE candidates, STUN and cross-network testing
+
+Goal: make calls work between different networks and show where they stop working. Two tabs on one computer always connect, because both sit on the same network. Two devices on different networks have to find a path through their routers (NAT), and that is what ICE and STUN do.
+
+How ICE and STUN fit together
+
+Each browser gathers candidates, which are possible addresses where it could receive audio. Both sides send their candidates to each other through the signaling server, then try the pairs until one works.
+
+Candidate type	Where it comes from	Meaning
+host	The device's own network interface	Works on the same machine or LAN only
+srflx	A STUN server	The public address the STUN server saw (server reflexive). Lets two peers behind ordinary NATs connect directly
+prflx	The other peer, during connectivity checks	A public address discovered while testing pairs (peer reflexive). Also the result of NAT traversal
+relay	A TURN server	The media is relayed through the server. Not used until the TURN phase
+
+STUN only tells a device its own public address. It never carries audio. If a NAT gives a different public port for every destination (a symmetric NAT, also common behind carrier-grade NAT on mobile networks) the address STUN found is useless to the other peer, and the call fails. That is the reason the project needs TURN in a later phase.
+
+What changed in Phase 6
+File	Change
+client/js/webrtc.js	Logs every local and remote candidate by type, counts them, logs iceGatheringState and iceConnectionState with timings, logs onicecandidateerror, queues remote candidates until setRemoteDescription has run, reads the selected candidate pair once connected, and explains why ICE failed
+client/js/stats.js	New: parseCandidate, getSelectedPair (reads getStats()), connectionKind
+client/js/main.js	Shows the connection type in the Connection: badge, adds ICE diagnostics to the event log, resets the badge when a call ends
+client/js/config.js	The signaling URL now defaults to the page's own host and port (so it works through an HTTPS tunnel); adds a second Google STUN server
+server/signaling.js	Signaling logic is unchanged. It now also serves the client/ folder on the same port, so one tunnel carries both the page and the WebSocket
+What you see while a call connects
+
+Open the browser console (F12, Console tab) on the device that presses Start Call. The event log on the page shows the summaries, and the console also shows every candidate:
+
+ICE servers: stun:stun.l.google.com:19302, stun:stun1.l.google.com:19302
+local ICE candidate: host udp 6c1d0e2a-....local:54321          (console only)
+local ICE candidate: srflx udp 203.0.113.7:54321                (console only)
+ICE gathering state: gathering (+4 ms)
+ICE gathering state: complete (+310 ms)
+Local candidates: host 1, srflx 1, relay 0
+remote ICE candidate: srflx udp 198.51.100.20:61234             (console only)
+ICE connection state: checking (+420 ms)
+ICE connection state: connected (+1180 ms)
+Connected +1185 ms after the call started
+Candidates seen: local (host 1, srflx 1, relay 0); remote (host 1, srflx 1, relay 0)
+Selected path: srflx 203.0.113.7:54321 ↔ srflx 198.51.100.20:61234 (udp, RTT 62 ms) → STUN (srflx)
+
+Notes:
+
+host addresses usually appear as random names ending in .local. Browsers hide the real LAN address with mDNS for privacy. This is normal.
+The Connection: badge shows the type of the path the call actually uses: Direct (host), STUN (srflx), STUN (prflx) or TURN (relay). Hover over it to see both endpoints.
+A message such as ICE server error 701 ... means one STUN request got no answer. If the call still connects it can be ignored (it often refers to an IPv6 address).
+Run it on one computer (quick check)
+sh
+cd server
+npm install        # first time only
+npm start
+
+Open http://localhost:8080 in two tabs, join the same room, and press Start Call. The badge shows Direct (host) because both tabs are on the same machine. This confirms the code works, but it does not test STUN.
+
+Test across two networks
+
+To test STUN you need two devices on different networks, for example a laptop on home Wi-Fi and a second laptop or a phone on a mobile hotspot or mobile data. The microphone only works on HTTPS or localhost, and the other network cannot reach your localhost, so you expose the server through an HTTPS tunnel. The tunnel only carries the web page and the signaling messages. The audio still travels directly between the devices.
+
+Start the server on device A (the laptop on home Wi-Fi):
+sh
+   cd server
+   npm start
+In a second terminal on device A, start a tunnel to port 8080. Use one of these: Cloudflare Tunnel (no account needed):
+sh
+   # install once: Windows  winget install --id Cloudflare.cloudflared
+   #               macOS    brew install cloudflared
+   cloudflared tunnel --url http://localhost:8080
+
+ngrok (free account and auth token needed):
+
+sh
+   ngrok http 8080
+
+The tunnel prints an address like https://random-words.trycloudflare.com. It changes every time you restart the tunnel.
+
+On device A, open the https://... tunnel address (or http://localhost:8080), enter a room ID such as abc123, press Join, and allow the microphone. Open the browser console (F12).
+On device B (on the other network), open the same https://... address, join the same room, and allow the microphone.
+On device A press Start Call. Wait up to about 30 seconds: a failing call is only declared failed after the browser has tried every candidate pair.
+Use headphones on both devices to avoid feedback. Speak on each side and check the other side hears you.
+Record the result in docs/phase6-test-log.md (candidate counts, the Selected path line, and whether it connected).
+
+Make sure the two devices really are on different networks. If both are on the same Wi-Fi they connect with host candidates and you learn nothing about STUN.
+
+Check with webrtc-internals
+
+Open chrome://webrtc-internals (Edge: edge://webrtc-internals) in a separate tab of the same browser before you press Start Call, on the device you are testing from. Each browser only shows its own connections.
+
+Expand the peer connection. The event log lists icegatheringstatechange, iceconnectionstatechange and every icecandidate with its type.
+The ICE candidate grid shows every candidate pair that was tried (local and remote address and type) and its state: succeeded or failed. The nominated pair is the one carrying the audio.
+The statistics graphs show the live candidate-pair and audio statistics (round-trip time, bytes sent and received, packets lost).
+Create dump saves everything as a file you can attach to the report.
+Reading the result
+What you see	What it means
+Badge Direct (host)	Both peers are on the same network or machine. Not a STUN test
+Badge STUN (srflx) or STUN (prflx)	The call connected through NAT using STUN. STUN works for this pair of networks
+Local candidates: host 1, srflx 0 and a warning	No srflx candidate: the STUN server was unreachable (UDP is blocked on that network, for example some campus or office networks)
+ICE failed ... Both sides found public (srflx) addresses but the direct path still failed	STUN worked but the NATs did not allow a direct path (symmetric or carrier-grade NAT). TURN is needed. This is the result that justifies the TURN phase
+ICE failed ... No candidates arrived from the peer	A signaling problem: the peer's candidates never reached this device
+Status Call failed	connectionState reached failed; the event log has the reason
+
+Expect some network pairs (strict NATs, symmetric NAT, some mobile carriers) to fail on STUN alone. Do not treat that as a bug: keep the log lines and the webrtc-internals dump for the report.
+
+Troubleshooting
+"Signaling server unreachable" on device B: the tunnel is not running, or it points at the wrong port. It must point at the port the server prints (8080 by default). Restarting the tunnel gives a new address, so open the new one on both devices.
+Port already in use: choose another port and point the tunnel at it. PowerShell: $env:PORT=8081; npm start. macOS/Linux: PORT=8081 npm start.
+Windows firewall prompt when the server starts: allow Node.js on private networks.
+No sound on a phone: some mobile browsers block autoplay. The event log shows Remote audio blocked. Tap the page and press Start/End call again.
+Mic permission blocked: the page must be opened over the https:// tunnel address or http://localhost, never a plain http:// LAN address.
+The Connection badge does not change: the client finds the badge by its "Connection:" text. If you changed that text in index.html, restore it.
+Only the server and client from this repo are needed; the old npx http-server client -p 3000 flow still works if you want it.
+Run the automated tests
+
+The signaling tests are unchanged and still run from the server directory:
+
+sh
+npm test

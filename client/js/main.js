@@ -1,5 +1,6 @@
 import { SIGNALING_URL } from './config.js';
 import { SignalingClient } from './signaling.js';
+import { CONNECTION_LABELS, connectionKind } from './stats.js';
 import { CallSession, getLocalAudio, stopStream, watchAudioLevel } from './webrtc.js';
 
 const $ = (id) => document.getElementById(id);
@@ -29,6 +30,26 @@ const ui = {
   logCount: $('logCount'),
 };
 
+// The "Connection: —" badge in the header. It is found by its text so this
+// file does not depend on an id in index.html.
+function findConnectionBadge() {
+  const matches = [...document.body.querySelectorAll('*')].filter(
+    (element) => element.textContent.trim().startsWith('Connection:'),
+  );
+  // Use the innermost match, the one that contains no other match.
+  return matches.find((element) => !matches.some((other) => other !== element && element.contains(other))) ?? null;
+}
+
+const connectionBadge = findConnectionBadge();
+
+function setConnectionBadge(text, title = '', kind = '') {
+  if (!connectionBadge) return;
+  connectionBadge.textContent = text;
+  connectionBadge.title = title;
+  if (kind) connectionBadge.dataset.kind = kind;
+  else delete connectionBadge.dataset.kind;
+}
+
 const signaling = new SignalingClient(SIGNALING_URL);
 
 const state = {
@@ -57,7 +78,14 @@ function setStatus(text, kind = 'idle') {
   ui.statusLabel.dataset.state = kind;
 }
 
-function log(text, isError = false) {
+// level: 'info' (default), 'error' (or true), or 'debug' (browser console
+// only, used for the per-candidate details).
+function log(text, level = 'info') {
+  if (level === 'debug') {
+    console.log(text);
+    return;
+  }
+  const isError = level === true || level === 'error';
   const item = document.createElement('li');
   const time = document.createElement('span');
   time.className = 'time';
@@ -130,6 +158,19 @@ function roomStatus() {
   setStatus(state.peers === 2 ? 'Peer in room' : 'Waiting for peer', state.peers === 2 ? 'ok' : 'warn');
 }
 
+// Shows which kind of path the call is using (host, srflx/prflx or relay).
+function showConnectionType(pair) {
+  const kind = connectionKind(pair);
+  const label = CONNECTION_LABELS[kind];
+  const rtt = pair.rttMs === null ? '' : `, RTT ${pair.rttMs} ms`;
+  setConnectionBadge(
+    `Connection: ${label}`,
+    `Local ${pair.localType} ${pair.local}\nRemote ${pair.remoteType} ${pair.remote}\n${pair.protocol}${rtt}`,
+    kind,
+  );
+  log(`Selected path: ${pair.localType} ${pair.local} ↔ ${pair.remoteType} ${pair.remote} (${pair.protocol}${rtt}) → ${label}`);
+}
+
 function createCall() {
   const session = new CallSession({
     localStream: state.localStream,
@@ -158,6 +199,12 @@ function createCall() {
       setStatus(...CALL_STATUS[connectionState]);
       render();
     },
+    onLog: (text, level) => {
+      if (session === state.call) log(text, level);
+    },
+    onConnectionType: (pair) => {
+      if (session === state.call) showConnectionType(pair);
+    },
   });
   state.call = session;
   state.callState = 'new';
@@ -173,6 +220,7 @@ function endCall(reason) {
   state.stopRemoteMeter?.();
   state.stopRemoteMeter = null;
   ui.remoteAudio.srcObject = null;
+  setConnectionBadge('Connection: —');
   log(reason);
   roomStatus();
   render();
