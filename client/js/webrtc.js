@@ -47,6 +47,13 @@ export function watchAudioLevel(stream, onLevel) {
 // would sit in "connecting" forever. After this long it is ended as failed.
 export const SETUP_TIMEOUT_MS = 30000;
 
+// Phase 8: how often each peer pings the other over the chat channel to
+// measure application-level round-trip time.
+export const CHAT_PING_INTERVAL_MS = 2000;
+
+// Longest chat message accepted from the peer (the input allows 1000).
+const MAX_CHAT_LENGTH = 2000;
+
 const emptyCounts = () => ({ host: 0, srflx: 0, prflx: 0, relay: 0 });
 
 function formatCounts(counts) {
@@ -72,6 +79,12 @@ function formatCounts(counts) {
 // Phase 7: setupTimeMs is the call setup time, from the moment the offer was
 // created (caller) or received (callee) until connectionState first became
 // "connected". role says which of the two this peer was.
+//
+// Phase 8: text chat over an RTCDataChannel on the same connection.
+// - onChatState(readyState) reports 'connecting', 'open' or 'closed'.
+// - onChatMessage({ text, ts }) receives a message; ts is the sender's clock.
+// - onChatLatency(ms) receives the round-trip time of each ping/pong.
+// - sendChat(text) sends a message and returns it, or null if not open.
 export class CallSession {
   constructor({
     localStream,
@@ -81,12 +94,19 @@ export class CallSession {
     onStateChange,
     onLog = () => {},
     onConnectionType = () => {},
+    onChatState = () => {},
+    onChatMessage = () => {},
+    onChatLatency = () => {},
   }) {
     this.polite = polite;
     this.onSignal = onSignal;
     this.onStateChange = onStateChange;
     this.onLog = onLog;
     this.onConnectionType = onConnectionType;
+    this.onChatState = onChatState;
+    this.onChatMessage = onChatMessage;
+    this.onChatLatency = onChatLatency;
+    this.pingTimer = null;
     this.pendingCandidates = [];
     this.localCounts = emptyCounts();
     this.remoteCounts = emptyCounts();
@@ -103,6 +123,26 @@ export class CallSession {
     localStream.getTracks().forEach((track) => this.pc.addTrack(track, localStream));
 
     this.pc.ontrack = (event) => onRemoteStream(event.streams[0]);
+
+    // The chat channel must exist before createOffer(), otherwise the offer
+    // has no data (SCTP) section and the channel can never open. Both peers
+    // create the same pre-negotiated channel (id 0) here, instead of the
+    // caller creating it and the callee waiting for ondatachannel. That way
+    // there is exactly one channel even when both peers press Start Call at
+    // once (glare), and the callee does not depend on an extra event.
+    this.chat = this.pc.createDataChannel('chat', { negotiated: true, id: 0, ordered: true });
+    this.chat.onopen = () => {
+      this.log('Chat channel open');
+      this.onChatState('open');
+      this.pingTimer = setInterval(() => this.sendChatData({ type: 'ping', t: performance.now() }), CHAT_PING_INTERVAL_MS);
+      this.sendChatData({ type: 'ping', t: performance.now() });
+    };
+    this.chat.onclose = () => {
+      clearInterval(this.pingTimer);
+      this.log('Chat channel closed');
+      this.onChatState('closed');
+    };
+    this.chat.onmessage = (event) => this.handleChatData(event.data);
 
     this.pc.onicecandidate = (event) => {
       // A null candidate means gathering finished; the server only relays real ones.
@@ -318,9 +358,44 @@ export class CallSession {
     );
   }
 
+  sendChatData(message) {
+    if (this.chat.readyState !== 'open') return false;
+    this.chat.send(JSON.stringify(message));
+    return true;
+  }
+
+  sendChat(text) {
+    const message = { type: 'chat', text, ts: Date.now() };
+    return this.sendChatData(message) ? message : null;
+  }
+
+  // Everything on the channel is JSON with a type. Anything else is ignored,
+  // so a misbehaving peer cannot break the page.
+  handleChatData(data) {
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (message?.type === 'chat' && typeof message.text === 'string') {
+      const ts = Number.isFinite(message.ts) ? message.ts : Date.now();
+      this.onChatMessage({ text: message.text.slice(0, MAX_CHAT_LENGTH), ts });
+    } else if (message?.type === 'ping' && Number.isFinite(message.t)) {
+      this.sendChatData({ type: 'pong', t: message.t });
+    } else if (message?.type === 'pong' && Number.isFinite(message.t)) {
+      // t is our own performance.now() echoed back, so no clock sync is needed.
+      this.onChatLatency(Math.round(performance.now() - message.t));
+    }
+  }
+
   close() {
     this.closed = true;
     clearTimeout(this.setupTimer);
+    clearInterval(this.pingTimer);
+    this.chat.onopen = null;
+    this.chat.onclose = null;
+    this.chat.onmessage = null;
     this.pc.ontrack = null;
     this.pc.onicecandidate = null;
     this.pc.onicecandidateerror = null;

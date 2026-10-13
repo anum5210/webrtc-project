@@ -27,6 +27,11 @@ const ui = {
   micLevel: $('micLevel'),
   micStatus: $('micStatus'),
   statSetup: $('statSetup'),
+  chatLog: $('chatLog'),
+  chatForm: $('chatForm'),
+  chatInput: $('chatInput'),
+  chatSendButton: $('chatSendButton'),
+  chatState: $('chatState'),
   eventLog: $('eventLog'),
   logCount: $('logCount'),
 };
@@ -68,6 +73,9 @@ const state = {
   // When the current call connected (Date.now()), for the duration timer.
   connectedAt: null,
   durationTimer: null,
+  // Phase 8: chat DataChannel readyState and the latest ping/pong RTT.
+  chatState: 'closed',
+  chatLatencyMs: null,
 };
 
 // Readable text for every RTCPeerConnection.connectionState. failed and
@@ -149,6 +157,20 @@ function render() {
     : state.callState === 'disconnected' ? 'Connection interrupted'
     : 'Connecting…';
 
+  const chatOpen = state.chatState === 'open';
+  ui.chatInput.disabled = !chatOpen;
+  ui.chatSendButton.disabled = !chatOpen;
+  ui.chatInput.placeholder = chatOpen ? 'Type a message…'
+    : inCall ? 'Chat opens when the call connects…'
+    : 'Chat opens once a call is connected';
+  ui.chatState.dataset.state = state.chatState;
+  ui.chatState.textContent = chatOpen
+    ? `Open${state.chatLatencyMs === null ? '' : ` · ${state.chatLatencyMs} ms`}`
+    : state.chatState === 'connecting' ? 'Connecting…' : 'Not connected';
+  ui.chatState.title = chatOpen
+    ? 'DataChannel open. The number is the round-trip time of a ping/pong over the channel.'
+    : `DataChannel readyState: ${state.chatState}`;
+
   ui.roomInfo.textContent = inRoom
     ? `Room "${state.room}": ${state.peers} of 2 peers present.`
     : 'Enter a room ID and press Join. Open the same room in a second tab or browser to add a peer.';
@@ -169,6 +191,37 @@ function stopMicrophone() {
   state.stopMeter = null;
   stopStream(state.localStream);
   state.localStream = null;
+}
+
+function chatTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function scrollChat() {
+  ui.chatLog.scrollTop = ui.chatLog.scrollHeight;
+}
+
+// from is 'me' or 'peer'. ts is when the sender sent it, on the sender's clock.
+function addChatMessage(from, text, ts) {
+  const item = document.createElement('li');
+  item.className = `msg ${from}`;
+  const bubble = document.createElement('span');
+  bubble.className = 'bubble';
+  bubble.textContent = text; // textContent, never innerHTML: messages are untrusted
+  const meta = document.createElement('span');
+  meta.className = 'meta';
+  meta.textContent = `${from === 'me' ? 'You' : 'Peer'} · ${chatTime(ts)}`;
+  item.append(bubble, meta);
+  ui.chatLog.append(item);
+  scrollChat();
+}
+
+function addChatNotice(text) {
+  const item = document.createElement('li');
+  item.className = 'notice';
+  item.textContent = `${text} · ${chatTime(Date.now())}`;
+  ui.chatLog.append(item);
+  scrollChat();
 }
 
 function roomStatus() {
@@ -240,9 +293,25 @@ function createCall() {
     onConnectionType: (pair) => {
       if (session === state.call) showConnectionType(pair);
     },
+    onChatState: (chatState) => {
+      if (session !== state.call) return;
+      state.chatState = chatState;
+      if (chatState === 'open') addChatNotice('Chat connected');
+      render();
+    },
+    onChatMessage: ({ text, ts }) => {
+      if (session === state.call) addChatMessage('peer', text, ts);
+    },
+    onChatLatency: (ms) => {
+      if (session !== state.call) return;
+      state.chatLatencyMs = ms;
+      render();
+    },
   });
   state.call = session;
   state.callState = 'new';
+  state.chatState = 'connecting';
+  state.chatLatencyMs = null;
   ui.statSetup.textContent = 'measuring…';
   ui.statSetup.title = '';
   // The path type is only known once connected; until then ICE is still
@@ -255,6 +324,9 @@ function createCall() {
 function endCall(reason) {
   if (!state.call) return;
   const { setupTimeMs } = state.call;
+  if (state.chatState === 'open') addChatNotice('Chat closed');
+  state.chatState = 'closed';
+  state.chatLatencyMs = null;
   state.call.close();
   state.call = null;
   state.callState = 'idle';
@@ -420,6 +492,20 @@ ui.joinForm.addEventListener('submit', (event) => {
 });
 
 ui.muteButton.addEventListener('click', toggleMute);
+
+ui.chatForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const text = ui.chatInput.value.trim();
+  if (!text || !state.call) return;
+  const sent = state.call.sendChat(text);
+  if (!sent) {
+    log('Chat message not sent: the chat channel is not open', 'error');
+    return;
+  }
+  addChatMessage('me', sent.text, sent.ts);
+  ui.chatInput.value = '';
+  ui.chatInput.focus();
+});
 
 ui.callButton.addEventListener('click', () => {
   if (state.call) {

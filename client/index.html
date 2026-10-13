@@ -99,11 +99,14 @@
 
       <div class="column">
         <section class="card chat-card">
-          <h2>Chat</h2>
+          <div class="card-head">
+            <h2>Chat</h2>
+            <span id="chatState" class="chat-state" data-state="closed" title="DataChannel readyState">Not connected</span>
+          </div>
           <ul id="chatLog" class="chat-log" data-empty="Messages appear here once a call is connected."></ul>
           <form id="chatForm" class="chat-form">
             <label for="chatInput" class="visually-hidden">Message</label>
-            <input id="chatInput" type="text" placeholder="Type a message…" autocomplete="off" disabled>
+            <input id="chatInput" type="text" placeholder="Chat opens once a call is connected" maxlength="1000" autocomplete="off" disabled>
             <button id="chatSendButton" type="submit" class="icon-button primary" aria-label="Send message" disabled>
               <svg><use href="#i-send"/></svg>
             </button>

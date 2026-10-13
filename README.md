@@ -471,3 +471,84 @@ reconnect later in the same call does not change it.
 For the report, repeat step 2 several times on each network setup (same
 machine, same LAN, across networks once TURN works) and record the caller's
 setup time each time.
+
+## Phase 8: Text chat over a DataChannel
+
+During a call the two peers can send text messages. The messages travel over
+an `RTCDataChannel` on the same peer connection as the audio, so they go
+directly between the browsers (or through the TURN relay later) and are
+encrypted with DTLS like the media. The signaling server never sees them.
+
+| File | Change |
+| --- | --- |
+| `client/js/webrtc.js` | `CallSession` creates the chat channel, sends and parses chat messages, and runs the ping/pong latency measurement |
+| `client/js/main.js` | Enables the chat box while the channel is open, shows messages with timestamps, shows the channel state and latency |
+| `client/index.html`, `client/style.css` | Chat state badge in the Chat card header and message bubbles |
+
+### How the channel is set up
+
+The channel must exist **before** `createOffer()`. Otherwise the SDP offer has
+no data section (`m=application ... webrtc-datachannel`) and the channel can
+never open. `CallSession` creates it in its constructor, which runs before the
+caller's offer and before the callee's answer:
+
+```js
+pc.createDataChannel('chat', { negotiated: true, id: 0, ordered: true });
+```
+
+Both peers create the same **pre-negotiated** channel (`negotiated: true`,
+`id: 0`) instead of the caller creating it and the callee waiting for
+`ondatachannel`. The result is the same single, ordered, reliable channel, but:
+
+- If both peers press Start Call at once (glare), there is still exactly one
+  channel. With the `ondatachannel` pattern each peer could end up with its
+  own channel.
+- The callee does not depend on an extra event to get the channel.
+
+### Messages
+
+Every message on the channel is JSON with a `type`:
+
+| Message | Sent when | Purpose |
+| --- | --- | --- |
+| `{"type":"chat","text":"hi","ts":1760000000000}` | You press Send | A chat message. `ts` is the sender's `Date.now()`, shown as the message time |
+| `{"type":"ping","t":12345.6}` | Every 2 seconds while the channel is open | Latency probe. `t` is the sender's `performance.now()` |
+| `{"type":"pong","t":12345.6}` | On receiving a ping | Echoes `t` back, so the sender computes the round-trip time with its own clock |
+
+Received text is always inserted with `textContent`, so HTML in a message is
+shown as text and never runs. Messages that are not valid JSON or have an
+unknown type are ignored. The input allows up to 1000 characters.
+
+### What you see
+
+- The **Chat** card header shows the channel state: `Not connected`,
+  `Connecting…` while the call connects, then `Open · 12 ms`. The number is
+  the latest ping/pong round-trip time over the DataChannel (application-level
+  latency, which includes SCTP and JavaScript overhead on top of the network
+  RTT).
+- The input and Send button are enabled only while the channel is `open`.
+- Your messages appear on the right, the peer's on the left, each with the
+  sender and time (`You · 9:41:07 PM`, `Peer · 9:41:09 PM`).
+- `Chat connected` and `Chat closed` notices mark the start and end of each
+  call. The history stays on screen after a call ends.
+- The event log records `Chat channel open` and `Chat channel closed`.
+
+### Test Phase 8
+
+1. Start the server and open `http://localhost:8081` in two tabs. Join the
+   same room in both. The chat box is disabled and the header says
+   `Not connected`.
+2. Press **Start Call**. When the call connects, the header changes to
+   `Open · … ms` in both tabs and the chat box is enabled.
+3. Send a message from each tab. It appears on the right in the sender's tab
+   and on the left in the other tab, with a timestamp.
+4. Send a message containing HTML, for example `<b>bold</b>`. It is shown as
+   plain text.
+5. Press **End Call**. Both tabs show `Chat closed`, the chat box is disabled
+   again, and the earlier messages stay visible.
+6. Press **Start Call** in both tabs at the same moment. The call and chat
+   still work, and each message arrives once.
+
+In `chrome://webrtc-internals` the data channel appears under the peer
+connection, with `messagesSent`/`messagesReceived` and `bytesSent`/
+`bytesReceived` statistics.

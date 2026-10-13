@@ -578,6 +578,77 @@ button:focus-visible {
   gap: 8px;
 }
 
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.card-head h2 {
+  margin-bottom: 0;
+}
+
+.chat-state {
+  padding: 1px 10px;
+  border-radius: 999px;
+  background: var(--card-subtle);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-state[data-state="open"] { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.chat-state[data-state="connecting"] { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
+
+.chat-log li {
+  display: flex;
+  flex-direction: column;
+  max-width: 85%;
+  margin-bottom: 8px;
+}
+
+.chat-log .msg {
+  align-items: flex-start;
+}
+
+.chat-log .msg.me {
+  margin-left: auto;
+  align-items: flex-end;
+}
+
+.chat-log .bubble {
+  padding: 6px 12px;
+  border-radius: 14px 14px 14px 4px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-log .msg.me .bubble {
+  border-radius: 14px 14px 4px 14px;
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+
+.chat-log .meta {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.chat-log .notice {
+  max-width: none;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
 /* Event log */
 
 .log-card {
