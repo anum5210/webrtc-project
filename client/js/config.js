@@ -23,8 +23,22 @@ export const AUDIO_CONSTRAINTS = {
 };
 
 // Public STUN servers (Google). STUN only tells a peer its public address, so
-// it cannot help when both sides are behind strict NATs. Phase 9/10 add our
-// own coturn STUN + TURN server here.
+// it cannot help when both sides are behind strict NATs.
+//
+// Phase 9 set up our own coturn STUN + TURN server (see coturn/ and the
+// README). It is not used by the app yet: Phase 10 adds it to this list. The
+// entries will look like this (replace YOUR_SERVER_IP and the credentials
+// with the values printed by coturn/setup-coturn.sh):
+//
+//   { urls: 'stun:YOUR_SERVER_IP:3478' },
+//   {
+//     urls: [
+//       'turn:YOUR_SERVER_IP:3478?transport=udp',
+//       'turn:YOUR_SERVER_IP:3478?transport=tcp',
+//     ],
+//     username: 'webrtcuser',
+//     credential: 'the-password-you-chose',
+//   },
 export const ICE_SERVERS = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
 ];

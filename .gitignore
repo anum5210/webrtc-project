@@ -1,3 +1,10 @@
 node_modules/
 .env
 *.log
+
+# coturn: never commit real credentials, private keys or generated configs
+coturn/*.local.conf
+coturn/turnserver.generated.conf
+coturn/.env
+*.pem
+*.key

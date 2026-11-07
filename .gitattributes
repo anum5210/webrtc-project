@@ -1,0 +1,4 @@
+# Keep Linux line endings so the coturn script and config work on the server
+# even when the repository is cloned on Windows.
+*.sh text eol=lf
+coturn/turnserver.conf text eol=lf

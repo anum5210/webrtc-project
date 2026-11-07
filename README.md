@@ -552,3 +552,238 @@ unknown type are ignored. The input allows up to 1000 characters.
 In `chrome://webrtc-internals` the data channel appears under the peer
 connection, with `messagesSent`/`messagesReceived` and `bytesSent`/
 `bytesReceived` statistics.
+
+## Phase 9: Your own STUN and TURN server (coturn)
+
+**Goal:** run our own STUN + TURN server on a machine with a public IP, and
+prove with an independent tool that it works. Phase 6 showed that STUN alone
+fails for some pairs of networks. TURN fixes that by relaying the media
+through a server that both peers can reach.
+
+The app does not use this server yet. In Phase 10 the server's address and
+credentials go into `client/js/config.js`. Doing Phase 9 first means that if
+something is wrong later, you already know the server itself is fine.
+
+### What STUN and TURN do here
+
+| Server | What it does | Carries audio? |
+| --- | --- | --- |
+| STUN | Tells a device its public address and port (the `srflx` candidate) | No |
+| TURN | Gives a device a public relay address on the server (the `relay` candidate). The peer sends audio to that address and the server forwards it | Yes, all of it |
+
+To get a relay address a client logs in with a username and password and asks
+for an allocation. The server then opens a UDP port from its relay range
+(49152-65535 here) for that client. That is why the whole range has to be open
+in the firewall, and why the server needs a public IP.
+
+### What was added in Phase 9
+
+| File | Purpose |
+| --- | --- |
+| `coturn/turnserver.conf` | The coturn configuration, as a template with placeholders for the public IP, realm, username and password |
+| `coturn/setup-coturn.sh` | Installs coturn on Ubuntu, fills in the template, opens the ufw ports and starts the service |
+| `docs/phase9-test-log.md` | A table to record the server details and test results for the report |
+| `client/js/config.js` | Comment only: shows the entries Phase 10 will add. The app's behavior has not changed |
+| `.gitignore`, `.gitattributes` | Keep generated configs, keys and passwords out of Git, and keep Linux line endings on the shell script |
+
+The committed `turnserver.conf` never contains real values. The script writes
+the real configuration to `/etc/turnserver.conf` on the server only.
+
+### Configuration explained
+
+| Setting | Meaning |
+| --- | --- |
+| `listening-port=3478` | The standard STUN/TURN port, on UDP and TCP |
+| `external-ip` | The public address handed out in relay candidates. On cloud servers the network card only has a private address, so this is written as `PUBLIC/PRIVATE`; the script detects both |
+| `realm`, `fingerprint`, `lt-cred-mech`, `user=name:password` | Long-term credentials: clients must log in before they can relay |
+| `min-port`, `max-port` | The UDP range for relay allocations |
+| `no-tls`, `no-dtls` | TLS on port 5349 needs a certificate for a domain name, which this project does not use |
+| `no-cli` | Turns off the telnet admin interface |
+| `user-quota`, `total-quota` | Limits on how many allocations one user and the whole server can hold |
+| `no-multicast-peers`, `denied-peer-ip=...` | Refuses to relay to private, loopback, link-local and reserved networks, so the server cannot be used to reach machines inside its own network |
+| `log-file`, `simple-log`, `verbose` | One plain log that records every login and allocation |
+
+### Step 1: Get a server with a public IP
+
+Use any Ubuntu 22.04 or 24.04 machine that has a public IPv4 address, for
+example Azure for Students, AWS (free tier), DigitalOcean (student credit) or
+Oracle Cloud (free tier). A small instance (1 vCPU, 1 GB RAM) is enough.
+
+Open these ports in the provider's firewall (called a security group, network
+security group or firewall rules, depending on the provider). This is separate
+from any firewall on the machine itself, and forgetting it is the most common
+reason for a TURN server that does not work.
+
+| Port | Protocol | Used for |
+| --- | --- | --- |
+| 22 | TCP | SSH, so you can log in |
+| 3478 | UDP | STUN and TURN |
+| 3478 | TCP | TURN over TCP (for networks that block UDP) |
+| 49152-65535 | UDP | Relayed media |
+
+### Step 2: Copy the coturn folder to the server
+
+From the repository root on your laptop (use the login name your provider
+gives you: `ubuntu` on AWS and Oracle, `azureuser` on Azure, `root` on
+DigitalOcean):
+
+```sh
+scp -r coturn ubuntu@<PUBLIC_IP>:~/
+ssh ubuntu@<PUBLIC_IP>
+```
+
+If the repository is public you can instead run `git clone` on the server.
+
+### Step 3: Run the installer
+
+On the server:
+
+```sh
+cd ~/coturn
+sudo TURN_USER=webrtcuser TURN_PASSWORD='ChooseALongPassword123' bash setup-coturn.sh
+```
+
+- User name, password and realm may contain only letters, digits and `. _ -`.
+- Leave out `TURN_PASSWORD` and the script generates one and prints it.
+- The public IP is detected automatically. If detection fails, add
+  `PUBLIC_IP=<your public IP>` to the command.
+- To see the generated config without installing anything, run it with
+  `DRY_RUN=1 TARGET=./turnserver.generated.conf` (no `sudo` needed).
+
+At the end the script prints the STUN URL, the two TURN URLs, the username and
+the password. Save them: Phase 10 needs them.
+
+### Step 4: Check that the service is running
+
+```sh
+systemctl status coturn
+sudo ss -lunp | grep 3478        # the UDP listener
+sudo ss -ltnp | grep 3478        # the TCP listener
+turnutils_stunclient -p 3478 <PUBLIC_IP>
+```
+
+`turnutils_stunclient` should print your server's address as the reflexive
+address, which shows the server answers STUN requests. The status should be
+`active (running)`.
+
+The log has one harmless warning about `STUN CHANGE_REQUEST`. It only means the
+server has a single IP address.
+
+### Step 5: Test with the Trickle ICE page
+
+This tests the server from outside, exactly as a browser would use it, with no
+code of ours involved. Do it from a device that is not on the server's
+network, for example a laptop on a phone hotspot, so that the cloud firewall is
+tested too.
+
+1. Open
+   `https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/`.
+2. Select the default Google STUN entry in the list and press **Remove
+   Server**.
+3. Enter `stun:<PUBLIC_IP>:3478` and press **Add Server**.
+4. Enter `turn:<PUBLIC_IP>:3478?transport=udp`, the username and the
+   password, and press **Add Server**.
+5. Press **Gather candidates**.
+
+Expected result in the table of candidates:
+
+| Type | Address | What it proves |
+| --- | --- | --- |
+| `host` | the device's own address | Normal, always present |
+| `srflx` | your network's public IP | The STUN part works |
+| `relay` | the server's public IP and a port between 49152 and 65535 | The TURN part works |
+
+Repeat with `turn:<PUBLIC_IP>:3478?transport=tcp` and check that a `relay`
+candidate also appears. Finally try a wrong password: no `relay` candidate
+should appear and an error 401 is reported, which shows that the server
+refuses users who are not logged in.
+
+A quick extra check from Windows PowerShell that the TCP port is reachable
+(UDP cannot be tested this way):
+
+```powershell
+Test-NetConnection <PUBLIC_IP> -Port 3478
+```
+
+`TcpTestSucceeded : True` means the port is open.
+
+### Step 6: Read the coturn log
+
+```sh
+sudo tail -f /var/log/turnserver/turnserver.log
+sudo journalctl -u coturn -f
+```
+
+While you press **Gather candidates**, the log shows lines like:
+
+```text
+session ...: realm <webrtc-project> user <>: incoming packet message processed, error 401: Unauthorized
+session ...: new, realm=<webrtc-project>, username=<webrtcuser>, lifetime=777
+session ...: realm <webrtc-project> user <webrtcuser>: incoming packet ALLOCATE processed, success
+```
+
+The `401 Unauthorized` line is not a failure. It is the first step of the
+login: the client sends a request without credentials, the server answers 401
+with a challenge, and the client repeats the request with the credentials. The
+`ALLOCATE ... success` line that follows is the relay being created. A `401`
+that is never followed by `success` means the credentials are wrong.
+
+### Reading the result
+
+| What you see | What it means |
+| --- | --- |
+| `srflx` and `relay` candidates appear | The server works. Phase 9 is done |
+| `srflx` but no `relay`, and error 401 | Wrong username, password or realm |
+| Neither `srflx` nor `relay`, error 701 | The server is not reachable: UDP/TCP 3478 is blocked in the cloud firewall, the service is not running, or the IP is wrong |
+| `relay` candidate has a private address such as `10.x.x.x` | `external-ip` is wrong. Rerun the script with the correct `PUBLIC_IP` |
+| `Test-NetConnection` fails | TCP 3478 is blocked in the cloud firewall |
+
+### Troubleshooting
+
+- **`coturn did not start`:** the script prints the last log lines. A typo in
+  the config is reported there. You can also run
+  `journalctl -xeu coturn --no-pager | tail -40`.
+- **Everything looks right but nothing can connect (Oracle Cloud and some
+  other images):** the machine's own firewall rules block the ports even
+  though the cloud security group is open. Check with `sudo iptables -L INPUT -n --line-numbers`.
+  If there is a `REJECT` rule, insert the ports before it:
+
+  ```sh
+  sudo iptables -I INPUT 1 -p udp --dport 3478 -j ACCEPT
+  sudo iptables -I INPUT 1 -p tcp --dport 3478 -j ACCEPT
+  sudo iptables -I INPUT 1 -p udp --dport 49152:65535 -j ACCEPT
+  ```
+
+- **`bash: setup-coturn.sh: $'\r': command not found`:** the file was saved
+  with Windows line endings. Fix it with `sed -i 's/\r$//' setup-coturn.sh`.
+  The included `.gitattributes` prevents this when the file comes from Git.
+- **Port 3478 is already in use:** another STUN/TURN service is running. Find
+  it with `sudo ss -lunp | grep 3478` and stop it, or change
+  `listening-port` in the template and open that port instead.
+- **Change the password later:** edit the `user=` line in
+  `/etc/turnserver.conf`, then `sudo systemctl restart coturn`.
+
+### Security and cost notes
+
+- The credentials are only in `/etc/turnserver.conf` on the server (readable
+  by root and the `turnserver` group) and in whatever you copy into
+  `config.js` in Phase 10. Do not commit real passwords. Phase 10 can replace
+  the fixed password with time-limited credentials; the template already has
+  the two lines for that.
+- Anything in `client/js/config.js` is visible to every visitor of the page.
+  A fixed TURN password there lets anyone use your server's bandwidth, so
+  stop the server (or the cloud instance) when you are not testing.
+- WebRTC media stays encrypted end to end (DTLS-SRTP) even when it passes
+  through the relay: TURN forwards packets and cannot read them.
+- Many providers charge for traffic that leaves the server. A voice call uses
+  only about 30-50 kbit/s per direction, so tests cost very little.
+
+### What to keep for the report
+
+- A screenshot of `systemctl status coturn` showing `active (running)`.
+- The Trickle ICE result showing both a `srflx` and a `relay` candidate, and
+  the failed attempt with a wrong password.
+- The coturn log lines for a successful allocation.
+- The firewall rules you opened and the list of settings above.
+
+Record the details in `docs/phase9-test-log.md`.
