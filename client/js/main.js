@@ -73,9 +73,20 @@ function setConnectionBadge(text, title = '', kind = '') {
 
 const signaling = new SignalingClient(SIGNALING_URL);
 
+// Phase 13: identifies this page to the signaling server, so after a lost
+// WebSocket it can get its place in the room back (see RECONNECT_GRACE_MS in
+// server/signaling.js). randomUUID needs a secure context, as the mic does.
+const CLIENT_ID = crypto.randomUUID?.() ?? Math.random().toString(36).slice(2);
+
+// Phase 13: waits between attempts to reconnect to the signaling server.
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
+const MAX_RECONNECT_ATTEMPTS = 10; // about 2 minutes in total
+
 const state = {
   room: null,
   joining: false,
+  // Phase 13: { attempt, timer } while reconnecting to the signaling server.
+  reconnect: null,
   peers: 0,
   localStream: null,
   stopMeter: null,
@@ -104,6 +115,7 @@ const CALL_STATUS = {
   connecting: ['Connecting call…', 'warn'],
   connected: ['In call', 'ok'],
   disconnected: ['Connection interrupted', 'warn'],
+  reconnecting: ['Reconnecting call…', 'warn'],
   failed: ['Call failed', 'error'],
   closed: ['Call ended', 'idle'],
 };
@@ -178,6 +190,7 @@ function render() {
     : state.callState === 'connected'
       ? `In call · ${formatDuration(Date.now() - (state.connectedAt ?? Date.now()))}`
     : state.callState === 'disconnected' ? 'Connection interrupted'
+    : state.callState === 'reconnecting' ? 'Reconnecting…'
     : 'Connecting…';
 
   const chatOpen = state.chatState === 'open';
@@ -366,7 +379,9 @@ function createCall() {
     iceServers,
     forceRelay: state.forceRelay,
     onSignal: (message) => {
-      if (signaling.isOpen) signaling.send(message);
+      if (!signaling.isOpen) return false;
+      signaling.send(message);
+      return true;
     },
     onRemoteStream: (stream) => {
       if (session !== state.call || ui.remoteAudio.srcObject === stream) return;
@@ -494,10 +509,48 @@ async function startCall() {
 function resetRoom() {
   endCall('Call ended');
   stopMicrophone();
+  clearTimeout(state.reconnect?.timer);
+  state.reconnect = null;
   state.room = null;
   state.peers = 0;
   state.joining = false;
   render();
+}
+
+// Phase 13: the signaling connection dropped while in a room. The audio and
+// chat go directly between the browsers, so the call keeps running; only new
+// signaling (such as an ICE restart) has to wait until the server is back.
+function scheduleReconnect() {
+  const attempt = (state.reconnect?.attempt ?? 0) + 1;
+  if (attempt > MAX_RECONNECT_ATTEMPTS) {
+    log(`Could not reach the signaling server after ${MAX_RECONNECT_ATTEMPTS} attempts`, true);
+    resetRoom();
+    setStatus('Disconnected from server', 'error');
+    return;
+  }
+  const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length) - 1];
+  if (attempt === 1) {
+    log(`Signaling connection lost${state.call ? '. The call continues' : ''}; reconnecting…`, true);
+  }
+  log(`Reconnecting to the signaling server in ${delay / 1000} s (attempt ${attempt} of ${MAX_RECONNECT_ATTEMPTS})`);
+  setStatus('Reconnecting to server…', 'warn');
+  state.reconnect = { attempt, timer: setTimeout(reconnect, delay) };
+}
+
+async function reconnect() {
+  if (state.room === null) return;
+  try {
+    await signaling.connect();
+    signaling.send({ type: 'join', room: state.room, clientId: CLIENT_ID });
+  } catch {
+    // The 'close' event that follows a failed attempt schedules the next one.
+  }
+}
+
+// The status badge for the current call, or for the room if there is none.
+function refreshStatus() {
+  if (state.call) setStatus(...(CALL_STATUS[state.callState] ?? CALL_STATUS.connecting));
+  else roomStatus();
 }
 
 async function join(room) {
@@ -518,7 +571,7 @@ async function join(room) {
     setStatus('Connecting to signaling server…', 'warn');
     await Promise.all([signaling.connect(), loadIceConfig()]);
     state.room = room;
-    signaling.send({ type: 'join', room });
+    signaling.send({ type: 'join', room, clientId: CLIENT_ID });
   } catch (error) {
     log(error.message, true);
     setStatus('Signaling server unreachable', 'error');
@@ -543,9 +596,29 @@ function toggleMute() {
 
 signaling.on('open', () => log(`Connected to signaling server ${SIGNALING_URL}`));
 
-signaling.on('joined', ({ peers }) => {
+signaling.on('joined', ({ peers, rejoined }) => {
+  const wasReconnecting = state.reconnect !== null;
+  clearTimeout(state.reconnect?.timer);
+  state.reconnect = null;
   state.joining = false;
   state.peers = peers;
+  if (wasReconnecting) {
+    if (rejoined) {
+      log(`Reconnected: back in room "${state.room}" (${peers}/2 peers)`);
+      state.call?.resumeRecovery();
+    } else {
+      // The server no longer knew our place: it expired, or the server was
+      // restarted. The direct connection decides whether the call goes on: if
+      // the peer ended it, the chat channel closes and the call ends here too.
+      // polite must not change during a call, or both peers could yield.
+      if (!state.call) state.polite = peers === 1;
+      log(`Reconnected and joined room "${state.room}" again (${peers}/2 peers); the server had lost the old place`
+        + `${state.call ? '. The call continues while the direct connection works' : ''}`);
+    }
+    refreshStatus();
+    render();
+    return;
+  }
   state.polite = peers === 1;
   log(`Joined room "${state.room}" (${peers}/2 peers)`);
   setStatus(peers === 2 ? 'Peer in room' : 'Waiting for peer', peers === 2 ? 'ok' : 'warn');
@@ -560,9 +633,28 @@ signaling.on('full', () => {
 
 signaling.on('peer-joined', () => {
   state.peers = 2;
+  if (state.call) {
+    // Our peer joining again after the server restarted.
+    log('The peer joined the room again');
+    state.call.resumeRecovery();
+    refreshStatus();
+    render();
+    return;
+  }
   log('Peer joined the room');
   setStatus('Peer in room', 'ok');
   render();
+});
+
+// Phase 13: the peer's WebSocket dropped; the server keeps its place for a
+// while and the call keeps running.
+signaling.on('peer-disconnected', ({ graceMs }) => {
+  log(`The peer lost its connection to the signaling server. Waiting up to ${Math.round(graceMs / 1000)} s for it to come back${state.call ? '; the call continues' : ''}`);
+});
+
+signaling.on('peer-rejoined', () => {
+  log('The peer is back on the signaling server');
+  state.call?.resumeRecovery();
 });
 
 signaling.on('peer-left', () => {
@@ -605,8 +697,12 @@ signaling.on('hangup', () => endCall('Peer ended the call'));
 signaling.on('error', ({ message }) => log(`Server error: ${message}`, true));
 
 signaling.on('close', () => {
-  log('Signaling connection closed', state.room !== null);
-  if (state.room !== null || state.joining) {
+  if (state.room !== null) {
+    scheduleReconnect();
+    return;
+  }
+  log('Signaling connection closed');
+  if (state.joining) {
     resetRoom();
     setStatus('Disconnected from server', 'error');
   }
@@ -688,6 +784,16 @@ ui.copyLinkButton.addEventListener('click', async () => {
 // Pre-fill the room from an invite link (?room=abc123).
 ui.roomInput.value = new URLSearchParams(window.location.search).get('room') || '';
 
-window.addEventListener('beforeunload', () => signaling.close());
+window.addEventListener('beforeunload', () => {
+  // An explicit leave tells the peer at once, instead of after the grace period.
+  if (state.room !== null && signaling.isOpen) signaling.send({ type: 'leave' });
+  state.room = null;
+  signaling.close();
+});
+
+// For the browser console and automated tests, for example
+// webrtcDebug.call.pc.getStats() or webrtcDebug.call.connectionLost('test')
+// (starts the recovery as if the connection had dropped).
+window.webrtcDebug = { state, signaling, get call() { return state.call; } };
 
 render();

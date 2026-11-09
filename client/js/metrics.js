@@ -69,6 +69,9 @@ export function summarizeCall(call) {
     lossPct: last?.lossPct ?? null,
     bitrateInKbps: describe(samples, 'bitrateInKbps'),
     bitrateOutKbps: describe(samples, 'bitrateOutKbps'),
+    // Phase 13: connection drops that were recovered during the call.
+    interruptions: call.recoveries?.length ?? 0,
+    recoveryMsTotal: (call.recoveries ?? []).reduce((sum, recovery) => sum + recovery.durationMs, 0),
   };
 }
 
@@ -78,7 +81,8 @@ export function describeSummary(call, summary = summarizeCall(call)) {
   const kbps = (value) => (value === null ? 'n/a' : `${value.avg}`);
   return `${call.connection ?? 'unknown path'}, ${summary.durationS} s, setup ${call.setupTimeMs ?? 'n/a'} ms, `
     + `RTT avg ${ms(summary.rttMs)}, jitter avg ${ms(summary.jitterMs)}, loss ${summary.lossPct ?? 'n/a'} %, `
-    + `bitrate in/out avg ${kbps(summary.bitrateInKbps)}/${kbps(summary.bitrateOutKbps)} kbps`;
+    + `bitrate in/out avg ${kbps(summary.bitrateInKbps)}/${kbps(summary.bitrateOutKbps)} kbps`
+    + (summary.interruptions ? `, ${summary.interruptions} interruption(s) recovered in ${summary.recoveryMsTotal} ms` : '');
 }
 
 // Averages over all calls of each kind of path (direct, stun, relay), and the
@@ -153,14 +157,14 @@ export function summaryCsv(list) {
   const header = [
     'call', 'started_at', 'room', 'role', 'force_relay', 'connection', 'kind', 'setup_time_ms',
     'duration_s', 'samples', 'rtt_avg_ms', 'rtt_median_ms', 'rtt_max_ms', 'jitter_avg_ms', 'jitter_max_ms',
-    'loss_pct', 'bitrate_in_avg_kbps', 'bitrate_out_avg_kbps',
+    'loss_pct', 'bitrate_in_avg_kbps', 'bitrate_out_avg_kbps', 'interruptions', 'recovery_ms_total',
   ];
   const rows = list.map((call) => {
     const s = summarizeCall(call);
     return [
       call.id, call.startedAt, call.room, call.role, call.forceRelay, call.connection, call.kind, call.setupTimeMs,
       s.durationS, s.samples, s.rttMs?.avg, s.rttMs?.median, s.rttMs?.max, s.jitterMs?.avg, s.jitterMs?.max,
-      s.lossPct, s.bitrateInKbps?.avg, s.bitrateOutKbps?.avg,
+      s.lossPct, s.bitrateInKbps?.avg, s.bitrateOutKbps?.avg, s.interruptions, s.recoveryMsTotal,
     ];
   });
   return toCsv(header, rows);

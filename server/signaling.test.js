@@ -28,7 +28,7 @@ function closeServer(server) {
 }
 
 test('rooms admit two peers, relay signaling, and notify on leave', async (t) => {
-  const server = createSignalingServer(0);
+  const server = createSignalingServer(0, { reconnectGraceMs: 0 });
   await once(server, 'listening');
   t.after(() => closeServer(server));
   const port = server.address().port;
@@ -100,7 +100,7 @@ test('invalid JSON receives an error without disconnecting the client', async (t
 });
 
 test('heartbeat keeps responsive clients and drops ones that stop answering pings', async (t) => {
-  const server = createSignalingServer(0, { heartbeatMs: 50 });
+  const server = createSignalingServer(0, { heartbeatMs: 50, reconnectGraceMs: 0 });
   await once(server, 'listening');
   t.after(() => closeServer(server));
   const port = server.address().port;
@@ -125,4 +125,85 @@ test('heartbeat keeps responsive clients and drops ones that stop answering ping
   // Several more intervals pass and the responsive client is still connected.
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(alive.readyState, WebSocket.OPEN);
+});
+
+test('a client that reconnects within the grace period gets its place back', async (t) => {
+  const server = createSignalingServer(0, { reconnectGraceMs: 300 });
+  await once(server, 'listening');
+  t.after(() => closeServer(server));
+  const port = server.address().port;
+  const first = await connect(port);
+  const second = await connect(port);
+
+  const firstJoined = nextMessage(first);
+  send(first, { type: 'join', room: 'r', clientId: 'client-a' });
+  await firstJoined;
+  const peerJoined = nextMessage(first);
+  const secondJoined = nextMessage(second);
+  send(second, { type: 'join', room: 'r', clientId: 'client-b' });
+  await secondJoined;
+  await peerJoined;
+
+  // The second client's connection drops: the first is told, but not "peer-left".
+  const disconnected = nextMessage(first);
+  second.terminate();
+  assert.deepEqual(await disconnected, { type: 'peer-disconnected', graceMs: 300 });
+
+  // A stranger cannot take the reserved place.
+  const stranger = await connect(port);
+  const strangerReply = nextMessage(stranger);
+  send(stranger, { type: 'join', room: 'r', clientId: 'client-c' });
+  assert.deepEqual(await strangerReply, { type: 'full' });
+
+  // The same client comes back on a new connection.
+  const again = await connect(port);
+  const rejoined = nextMessage(again);
+  const peerRejoined = nextMessage(first);
+  send(again, { type: 'join', room: 'r', clientId: 'client-b' });
+  assert.deepEqual(await rejoined, { type: 'joined', peers: 2, rejoined: true });
+  assert.deepEqual(await peerRejoined, { type: 'peer-rejoined' });
+
+  // Relaying works with the new connection, and the grace timer no longer fires.
+  const offer = nextMessage(again);
+  send(first, { type: 'offer', sdp: 'restart' });
+  assert.deepEqual(await offer, { type: 'offer', sdp: 'restart' });
+  let extra = null;
+  first.once('message', (raw) => { extra = JSON.parse(raw.toString()); });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(extra, null);
+});
+
+test('the place is freed when the grace period ends, and at once on leave', async (t) => {
+  const server = createSignalingServer(0, { reconnectGraceMs: 100 });
+  await once(server, 'listening');
+  t.after(() => closeServer(server));
+  const port = server.address().port;
+  const first = await connect(port);
+  const second = await connect(port);
+
+  const firstJoined = nextMessage(first);
+  send(first, { type: 'join', room: 'g', clientId: 'a' });
+  await firstJoined;
+  const peerJoined = nextMessage(first);
+  const secondJoined = nextMessage(second);
+  send(second, { type: 'join', room: 'g', clientId: 'b' });
+  await secondJoined;
+  await peerJoined;
+
+  const disconnected = nextMessage(first);
+  second.terminate();
+  await disconnected;
+  const left = nextMessage(first);
+  assert.deepEqual(await left, { type: 'peer-left' });
+
+  // An explicit leave does not wait.
+  const third = await connect(port);
+  const thirdJoined = nextMessage(third);
+  const peerJoinedAgain = nextMessage(first);
+  send(third, { type: 'join', room: 'g', clientId: 'c' });
+  assert.deepEqual(await thirdJoined, { type: 'joined', peers: 2 });
+  await peerJoinedAgain;
+  const leftAtOnce = nextMessage(first);
+  send(third, { type: 'leave' });
+  assert.deepEqual(await leftAtOnce, { type: 'peer-left' });
 });

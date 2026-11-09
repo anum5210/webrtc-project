@@ -82,11 +82,24 @@ function createStaticHandler(rootDir) {
 // terminated, so a phone that went to sleep does not keep its place in a room.
 const HEARTBEAT_INTERVAL_MS = 25000;
 
+// Phase 13: when a client's WebSocket drops (not an explicit "leave"), its
+// place in the room is kept this long. If the same client (same clientId)
+// joins again in time, it gets its place back and the other peer's call is
+// not ended. The audio does not need the signaling server, so the call keeps
+// running meanwhile. After this time the peer is told "peer-left" as before.
+const RECONNECT_GRACE_MS = 15000;
+const MAX_CLIENT_ID_LENGTH = 64;
+
 // With no options this behaves exactly as before (WebSocket only). With
 // { staticDir } it also serves that folder over HTTP on the same port, and
 // GET /ice-servers returns the STUN/TURN servers for the page (Phase 10).
 // turn is the result of turnConfigFromEnv(); null means public STUN only.
-function createSignalingServer(port = 8081, { staticDir, turn = null, heartbeatMs = HEARTBEAT_INTERVAL_MS } = {}) {
+function createSignalingServer(port = 8081, {
+  staticDir,
+  turn = null,
+  heartbeatMs = HEARTBEAT_INTERVAL_MS,
+  reconnectGraceMs = RECONNECT_GRACE_MS,
+} = {}) {
   let wss;
   if (staticDir) {
     const serveStatic = createStaticHandler(staticDir);
@@ -108,37 +121,105 @@ function createSignalingServer(port = 8081, { staticDir, turn = null, heartbeatM
     wss = new WebSocketServer({ port });
   }
 
+  // roomId -> Map of clientId -> seat { ws, graceTimer }. A seat whose ws is
+  // null belongs to a client that disconnected and may still come back.
   const rooms = new Map();
-  const roomByClient = new WeakMap();
+  const seatBySocket = new WeakMap(); // ws -> { roomId, clientId }
+  let anonymousClients = 0;
 
   function send(ws, message) {
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(message));
     }
   }
 
-  function leaveRoom(ws) {
-    const roomId = roomByClient.get(ws);
-    if (!roomId) return;
+  function sendToOthers(room, clientId, message) {
+    for (const [id, seat] of room) {
+      if (id !== clientId) send(seat.ws, message);
+    }
+  }
 
+  function removeSeat(roomId, clientId) {
     const room = rooms.get(roomId);
-    roomByClient.delete(ws);
-    if (!room) return;
+    const seat = room?.get(clientId);
+    if (!seat) return;
+    clearTimeout(seat.graceTimer);
+    room.delete(clientId);
+    sendToOthers(room, clientId, { type: 'peer-left' });
+    if (room.size === 0) rooms.delete(roomId);
+  }
 
-    room.delete(ws);
-    for (const peer of room) {
-      send(peer, { type: 'peer-left' });
+  // immediate: an explicit leave (or joining another room) frees the place at
+  // once. Otherwise the socket was lost and the place is kept for a while.
+  function leaveRoom(ws, { immediate }) {
+    const info = seatBySocket.get(ws);
+    if (!info) return;
+    seatBySocket.delete(ws);
+    const { roomId, clientId } = info;
+    const room = rooms.get(roomId);
+    const seat = room?.get(clientId);
+    // The client already came back on a new socket: nothing to do.
+    if (!seat || seat.ws !== ws) return;
+
+    if (immediate || reconnectGraceMs <= 0) {
+      removeSeat(roomId, clientId);
+      return;
+    }
+    seat.ws = null;
+    seat.graceTimer = setTimeout(() => removeSeat(roomId, clientId), reconnectGraceMs);
+    seat.graceTimer.unref?.();
+    sendToOthers(room, clientId, { type: 'peer-disconnected', graceMs: reconnectGraceMs });
+  }
+
+  function join(ws, roomId, requestedId) {
+    const current = seatBySocket.get(ws);
+    if (current?.roomId === roomId) {
+      send(ws, { type: 'joined', peers: rooms.get(roomId).size });
+      return;
+    }
+    // Clients that send no clientId (older clients, wscat) get one per socket,
+    // so they can never take over somebody else's place.
+    const clientId = typeof requestedId === 'string' && requestedId.length > 0 && requestedId.length <= MAX_CLIENT_ID_LENGTH
+      ? requestedId
+      : `anonymous-${++anonymousClients}`;
+    const room = rooms.get(roomId) || new Map();
+
+    // The same client coming back: give it its place again.
+    const seat = room.get(clientId);
+    if (seat) {
+      if (current) leaveRoom(ws, { immediate: true });
+      clearTimeout(seat.graceTimer);
+      const oldSocket = seat.ws;
+      seat.ws = ws;
+      seatBySocket.set(ws, { roomId, clientId });
+      if (oldSocket && oldSocket !== ws) {
+        // A half-open old connection the server had not noticed yet.
+        seatBySocket.delete(oldSocket);
+        oldSocket.terminate();
+      }
+      send(ws, { type: 'joined', peers: room.size, rejoined: true });
+      sendToOthers(room, clientId, { type: 'peer-rejoined' });
+      return;
     }
 
-    if (room.size === 0) {
-      rooms.delete(roomId);
+    if (room.size >= 2) {
+      send(ws, { type: 'full' });
+      return;
     }
+
+    if (current) leaveRoom(ws, { immediate: true });
+    const targetRoom = rooms.get(roomId) || new Map();
+    targetRoom.set(clientId, { ws, graceTimer: null });
+    rooms.set(roomId, targetRoom);
+    seatBySocket.set(ws, { roomId, clientId });
+    send(ws, { type: 'joined', peers: targetRoom.size });
+    sendToOthers(targetRoom, clientId, { type: 'peer-joined' });
   }
 
   const heartbeat = setInterval(() => {
     for (const client of wss.clients) {
       if (!client.isAlive) {
-        client.terminate(); // fires 'close', which runs leaveRoom
+        client.terminate(); // fires 'close', which runs leaveRoom (with the grace period)
         continue;
       }
       client.isAlive = false;
@@ -178,34 +259,12 @@ function createSignalingServer(port = 8081, { staticDir, turn = null, heartbeatM
           return;
         }
 
-        const currentRoomId = roomByClient.get(ws);
-        if (currentRoomId === message.room) {
-          send(ws, { type: 'joined', peers: rooms.get(message.room).size });
-          return;
-        }
-
-        const room = rooms.get(message.room) || new Set();
-        if (room.size >= 2) {
-          send(ws, { type: 'full' });
-          return;
-        }
-
-        leaveRoom(ws);
-        const targetRoom = rooms.get(message.room) || new Set();
-        const existingPeers = [...targetRoom];
-        targetRoom.add(ws);
-        rooms.set(message.room, targetRoom);
-        roomByClient.set(ws, message.room);
-        send(ws, { type: 'joined', peers: targetRoom.size });
-
-        for (const peer of existingPeers) {
-          send(peer, { type: 'peer-joined' });
-        }
+        join(ws, message.room, message.clientId);
         return;
       }
 
       if (message.type === 'leave') {
-        leaveRoom(ws);
+        leaveRoom(ws, { immediate: true });
         return;
       }
 
@@ -231,21 +290,19 @@ function createSignalingServer(port = 8081, { staticDir, turn = null, heartbeatM
         return;
       }
 
-      const roomId = roomByClient.get(ws);
-      const room = roomId && rooms.get(roomId);
+      const info = seatBySocket.get(ws);
+      const room = info && rooms.get(info.roomId);
       if (!room) {
         send(ws, { type: 'error', message: 'Join a room before sending signaling messages.' });
         return;
       }
 
-      for (const peer of room) {
-        if (peer !== ws) {
-          send(peer, message);
-        }
-      }
+      // A peer that is reconnecting misses these; the client restarts ICE
+      // once both are back if the call needs it.
+      sendToOthers(room, info.clientId, message);
     });
 
-    ws.on('close', () => leaveRoom(ws));
+    ws.on('close', () => leaveRoom(ws, { immediate: false }));
   });
 
   return wss;

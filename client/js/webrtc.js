@@ -1,7 +1,7 @@
 import { AUDIO_CONSTRAINTS } from './config.js';
 import { describeIceServers, hasTurn } from './ice.js';
 import {
-  CANDIDATE_TYPES, classifyPath, computeSample, parseCandidate, readAudioCounters, selectedPairFromReport,
+  CANDIDATE_TYPES, classifyPath, computeSample, parseCandidate, readAudioCounters, readEncryption, selectedPairFromReport,
 } from './stats.js';
 
 export async function getLocalAudio() {
@@ -59,6 +59,14 @@ export const CHAT_PING_INTERVAL_MS = 2000;
 // and records one RTT/jitter/loss/bitrate sample.
 export const STATS_INTERVAL_MS = 1000;
 
+// Phase 13: recovering a call whose connection dropped (Wi-Fi off and on,
+// switching networks). "disconnected" often fixes itself, so ICE is only
+// restarted after RECOVERY_DELAY_MS, then again every ICE_RESTART_INTERVAL_MS
+// until it works or RECOVERY_TIMEOUT_MS has passed.
+export const RECOVERY_DELAY_MS = 3000;
+export const ICE_RESTART_INTERVAL_MS = 10000;
+export const RECOVERY_TIMEOUT_MS = 45000;
+
 // Longest chat message accepted from the peer (the input allows 1000).
 const MAX_CHAT_LENGTH = 2000;
 
@@ -108,6 +116,15 @@ function formatCounts(counts) {
 // is added to samples and passed to onStats(sample). Each sample also has
 // time (ISO), t (seconds since connected) and the connection label and kind
 // at that moment. record() returns the whole call for export.
+//
+// Phase 13: once a call has been connected, a lost connection is recovered
+// with an ICE restart (a new offer with iceRestart: true, which gathers fresh
+// candidates and finds a new path). The impolite peer restarts first and the
+// polite one waits twice as long, so they rarely both send an offer. While
+// this runs onStateChange receives 'reconnecting'; it receives 'failed' only
+// when RECOVERY_TIMEOUT_MS has passed. Each recovery is kept in recoveries.
+// onSignal returns false if the message could not be sent (signaling down);
+// resumeRecovery() is called when signaling is back.
 export class CallSession {
   constructor({
     localStream,
@@ -142,6 +159,9 @@ export class CallSession {
     this.samples = [];
     this.startedAtIso = new Date().toISOString();
     this.connectedAt = null;
+    this.encryptionLogged = false;
+    this.recovery = null; // { startedAt, restarts, timer } while recovering
+    this.recoveries = [];
     this.pendingCandidates = [];
     this.localCounts = emptyCounts();
     this.remoteCounts = emptyCounts();
@@ -182,6 +202,13 @@ export class CallSession {
       clearInterval(this.pingTimer);
       this.log('Chat channel closed');
       this.onChatState('closed');
+      // Phase 13: the channel only closes when the peer closed its connection
+      // (a network drop does not close it). That also ends calls whose hangup
+      // message was lost because the signaling connection was down.
+      if (this.setupTimeMs !== null) {
+        this.log('The peer closed the connection');
+        this.onStateChange('closed');
+      }
     };
     this.chat.onmessage = (event) => this.handleChatData(event.data);
 
@@ -215,12 +242,25 @@ export class CallSession {
 
     this.pc.oniceconnectionstatechange = () => {
       const state = this.pc.iceConnectionState;
-      this.log(`ICE connection state: ${state} (${this.elapsed()})`, state === 'failed' ? 'error' : 'info');
-      if (state === 'failed') this.diagnoseFailure();
+      // A call that was connected before can be recovered (Phase 13).
+      const recoverable = this.setupTimeMs !== null;
+      this.log(`ICE connection state: ${state} (${this.elapsed()})`, state === 'failed' && !recoverable ? 'error' : 'info');
+      if (!recoverable) {
+        if (state === 'failed') this.diagnoseFailure();
+      } else if (state === 'disconnected' || state === 'failed') {
+        this.connectionLost(state);
+      } else if (state === 'connected' || state === 'completed') {
+        this.connectionRestored();
+      }
     };
 
     this.pc.onconnectionstatechange = () => {
       const state = this.pc.connectionState;
+      if (state === 'failed' && this.setupTimeMs !== null) {
+        // Not the end of the call yet: the ICE restarts may still work.
+        onStateChange('reconnecting');
+        return;
+      }
       if (state === 'connected' || state === 'failed') clearTimeout(this.setupTimer);
       if (state === 'connected') {
         this.log(`Connected ${this.elapsed()} after the call started`);
@@ -285,15 +325,25 @@ export class CallSession {
 
   async start() {
     this.announce();
+    this.role = 'caller';
+    this.setupStartedAt = performance.now();
+    await this.makeOffer();
+  }
+
+  // Returns false if the offer could not be sent.
+  async makeOffer(options = {}) {
     // signalingState stays "stable" until setLocalDescription finishes, so
     // this flag is what tells handleOffer that our own offer is in progress.
     this.makingOffer = true;
-    this.role = 'caller';
-    this.setupStartedAt = performance.now();
     try {
-      const offer = await this.pc.createOffer();
+      // An earlier offer that was never answered (for example sent while the
+      // signaling connection was down) has to be withdrawn first.
+      if (this.pc.signalingState === 'have-local-offer') {
+        await this.pc.setLocalDescription({ type: 'rollback' });
+      }
+      const offer = await this.pc.createOffer(options);
       await this.pc.setLocalDescription(offer);
-      this.onSignal({ type: 'offer', sdp: offer.sdp });
+      return this.onSignal({ type: 'offer', sdp: offer.sdp }) !== false;
     } finally {
       this.makingOffer = false;
     }
@@ -305,10 +355,15 @@ export class CallSession {
     const receivedAt = performance.now();
     const collision = this.makingOffer || this.pc.signalingState !== 'stable';
     if (collision && !this.polite) return false;
-    // We answer this offer, so we are the callee, even if we had started an
-    // offer of our own that is now being rolled back.
-    this.role = 'callee';
-    this.setupStartedAt = receivedAt;
+    if (this.setupTimeMs === null) {
+      // We answer this offer, so we are the callee, even if we had started an
+      // offer of our own that is now being rolled back.
+      this.role = 'callee';
+      this.setupStartedAt = receivedAt;
+    } else if (this.recovery) {
+      // The peer is restarting ICE; give its restart time before sending our own.
+      this.scheduleRestart(ICE_RESTART_INTERVAL_MS);
+    }
     // On collision the polite peer's own offer is rolled back implicitly by
     // setRemoteDescription (supported in Chrome, Edge, Firefox and Safari).
     await this.pc.setRemoteDescription({ type: 'offer', sdp });
@@ -383,6 +438,13 @@ export class CallSession {
 
     const pair = selectedPairFromReport(report);
     if (pair) this.updatePath(pair);
+    if (!this.encryptionLogged) this.logEncryption(report);
+    // An ICE restart sent while ICE still looked connected changes no ICE
+    // state, so notice here that it was answered and the path works.
+    if (this.recovery?.restarts > 0 && this.pc.signalingState === 'stable'
+      && ['connected', 'completed'].includes(this.pc.iceConnectionState)) {
+      this.connectionRestored();
+    }
 
     // Samples keep being recorded while the connection is interrupted, so a
     // drop shows up as zero bitrate in the export.
@@ -411,7 +473,8 @@ export class CallSession {
     if (!previous) {
       this.log(`Candidates seen: local (${formatCounts(this.localCounts)}); remote (${formatCounts(this.remoteCounts)})`);
     } else {
-      this.log(`Path changed from ${previous.localType} ↔ ${previous.remoteType} to ${pair.localType} ↔ ${pair.remoteType}`);
+      const describe = (p) => `${p.localType} ${p.local} ↔ ${p.remoteType} ${p.remote}`;
+      this.log(`Path changed from ${describe(previous)} to ${describe(pair)}`);
     }
     this.sendPathReport();
     this.reportPath();
@@ -446,8 +509,77 @@ export class CallSession {
       setupTimeMs: this.setupTimeMs,
       connection: main?.connection ?? null,
       kind: main?.kind ?? null,
+      recoveries: this.recoveries,
       samples: this.samples,
     };
+  }
+
+  // Phase 13: WebRTC always encrypts. The DTLS handshake runs over the ICE
+  // path and its keys protect the audio (SRTP) and the chat (SCTP over DTLS).
+  // The certificate fingerprint is the a=fingerprint line in the SDP, which is
+  // how each peer checks it is talking to the browser that sent the offer.
+  logEncryption(report) {
+    const encryption = readEncryption(report);
+    if (!encryption) return;
+    this.encryptionLogged = true;
+    const fingerprint = encryption.fingerprint ? ` Local certificate (a=fingerprint in the SDP): ${encryption.fingerprint}` : '';
+    this.log(`Encrypted: ${encryption.dtlsVersion} (${encryption.dtlsCipher}), audio SRTP (${encryption.srtpCipher}).${fingerprint}`);
+  }
+
+  // ---- Phase 13: recovery -----------------------------------------------
+
+  connectionLost(state) {
+    if (this.recovery) return;
+    this.recovery = { startedAt: performance.now(), restarts: 0, timer: null };
+    this.log(`Connection lost (ICE ${state}). Trying to recover…`, 'error');
+    // The polite peer waits longer, so normally only one side restarts.
+    this.scheduleRestart(this.polite ? RECOVERY_DELAY_MS * 2 : RECOVERY_DELAY_MS);
+  }
+
+  connectionRestored() {
+    const { recovery } = this;
+    if (!recovery) return;
+    clearTimeout(recovery.timer);
+    this.recovery = null;
+    const durationMs = Math.round(performance.now() - recovery.startedAt);
+    this.recoveries.push({ at: new Date().toISOString(), durationMs, iceRestarts: recovery.restarts });
+    this.log(`Connection recovered after ${durationMs} ms (${recovery.restarts} ICE restart${recovery.restarts === 1 ? '' : 's'})`);
+  }
+
+  scheduleRestart(delayMs) {
+    if (!this.recovery) return;
+    clearTimeout(this.recovery.timer);
+    this.recovery.timer = setTimeout(() => this.restartIce(), delayMs);
+  }
+
+  async restartIce() {
+    const { recovery } = this;
+    if (this.closed || !recovery) return;
+    if (performance.now() - recovery.startedAt > RECOVERY_TIMEOUT_MS) {
+      this.recovery = null;
+      this.log(`Could not recover the connection within ${RECOVERY_TIMEOUT_MS / 1000} s (${recovery.restarts} ICE restarts)`, 'error');
+      this.onStateChange('failed');
+      return;
+    }
+    // Try again later if this restart does not bring the connection back.
+    this.scheduleRestart(ICE_RESTART_INTERVAL_MS);
+    try {
+      const sent = await this.makeOffer({ iceRestart: true });
+      if (sent) {
+        recovery.restarts += 1;
+        this.log(`ICE restart ${recovery.restarts}: sent a new offer to find a new path`);
+      } else {
+        this.log('ICE restart postponed: the signaling connection is down');
+      }
+    } catch (error) {
+      this.log(`ICE restart failed: ${error.message}`, 'error');
+    }
+  }
+
+  // Signaling is back after an outage. Offers sent meanwhile were lost, so
+  // restart now (the polite peer a little later) if the call still needs it.
+  resumeRecovery() {
+    if (this.recovery) this.scheduleRestart(this.polite ? RECOVERY_DELAY_MS : 0);
   }
 
   setupTimedOut() {
@@ -538,6 +670,7 @@ export class CallSession {
     clearTimeout(this.setupTimer);
     clearInterval(this.pingTimer);
     clearInterval(this.statsTimer);
+    clearTimeout(this.recovery?.timer);
     this.chat.onopen = null;
     this.chat.onclose = null;
     this.chat.onmessage = null;

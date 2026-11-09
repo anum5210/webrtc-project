@@ -1056,3 +1056,98 @@ throttling does not affect WebRTC audio.
 | `client/js/webrtc.js` | Reads `getStats()` every second (path and audio) and records the samples |
 | `client/js/metrics.js` | New. Stores the calls, makes the summaries, the comparison and the CSV/JSON files |
 | `client/js/main.js`, `index.html`, `style.css` | Live values and the export buttons |
+
+## Phase 13: Recovery, testing and the demo
+
+**Goal:** keep calls alive when the network or the server has a problem, test
+everything, and prepare the report and the demo.
+
+### What happens when something breaks
+
+| Problem | What the app does |
+| --- | --- |
+| The network drops for a moment (Wi-Fi off and on, switching to mobile data) | Waits 3 seconds, then does an **ICE restart**: a new offer that finds a new path. Tries every 10 seconds, gives up after 45 seconds |
+| The connection to the signaling server drops | **The call keeps going** (audio does not use the server). Reconnects after 1, 2, 4, 8, 15 seconds… and rejoins the room |
+| The peer's connection to the server drops | The server keeps the peer's place for 15 seconds, so the call is not ended |
+| The signaling server is restarted | Both peers rejoin; the call keeps going |
+| The peer closes the page | The call ends |
+
+The event log shows each step, for example:
+
+```text
+Connection lost (ICE disconnected). Trying to recover…
+ICE restart 1: sent a new offer to find a new path
+Connection recovered after 3087 ms (1 ICE restart)
+```
+
+Recovered drops are also counted in the **Summary CSV** (`interruptions`,
+`recovery_ms_total`).
+
+### Encryption
+
+When a call connects, the event log shows how it is encrypted:
+
+```text
+Encrypted: DTLS 1.3 (TLS_AES_128_GCM_SHA256), audio SRTP (SRTP_AES128_CM_HMAC_SHA1_80). Local certificate (a=fingerprint in the SDP): sha-256 61:E5:DD:...
+```
+
+[docs/architecture.md](docs/architecture.md) explains what this means and how
+to show it with `chrome://webrtc-internals` and Wireshark.
+
+### Test it
+
+Two quick checks on one computer (two tabs, start a call):
+
+1. **Server drop:** press Ctrl+C in the server window, wait 5 seconds, run
+   `npm start` again. The audio and chat keep working, and the log shows
+   `Reconnecting to the signaling server…` and then `Reconnected`.
+2. **Network drop (simulated):** in one tab press F12 and run
+   `webrtcDebug.call.connectionLost('test')` in the Console. Within a few
+   seconds the log shows `ICE restart 1` and `Connection recovered`.
+
+The real test is on two devices: during a call, turn Wi-Fi off on one of them
+for about 5 seconds, then back on. The status shows "Connection interrupted",
+then "In call" again.
+
+The full list of tests (same LAN, cross-network, forced TURN, mute, room
+full, network drop, browsers, …) is in
+[docs/test-checklist.md](docs/test-checklist.md). Fill in the Result column as
+you go.
+
+### Report material
+
+[docs/architecture.md](docs/architecture.md) has:
+
+- the architecture diagram and the call sequence diagram,
+- how recovery works,
+- the security explanation (DTLS-SRTP, fingerprints, Wireshark),
+- limitations and future work.
+
+The results come from Phase 12 (Summary CSV and the TURN overhead lines), and
+the screenshots from the event log, the badge and `chrome://webrtc-internals`.
+
+### Demo plan
+
+1. Start the server with the TURN variables and the tunnel **before** the
+   presentation. Check the TURN server is running (Phase 9).
+2. Show a call between a laptop and a phone on mobile data: the badge, the
+   live stats, the chat.
+3. Tick **Force TURN relay**, call again, and compare the RTT and setup time.
+4. Turn Wi-Fi off and on during a call to show the recovery.
+5. Show the `Encrypted:` line and `chrome://webrtc-internals`.
+6. Export the Summary CSV and show the results table.
+
+Record a screen video of the whole demo beforehand, in case the network fails
+on the day.
+
+### Files changed in Phase 13
+
+| File | Change |
+| --- | --- |
+| `server/signaling.js` | Keeps a disconnected client's place for 15 s (`clientId`, `peer-disconnected`, `peer-rejoined`) |
+| `server/signaling.test.js` | Tests for rejoining and for the place being freed |
+| `client/js/webrtc.js` | ICE restart recovery, the encryption line, ends the call when the peer closes its connection |
+| `client/js/stats.js` | Reads the DTLS/SRTP details |
+| `client/js/main.js` | Reconnects to the signaling server and rejoins the room; `webrtcDebug` for the console |
+| `client/js/metrics.js` | Interruptions in the summary |
+| `docs/architecture.md`, `docs/test-checklist.md` | New. Report material and the test list |

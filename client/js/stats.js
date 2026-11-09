@@ -101,6 +101,24 @@ export function readAudioCounters(stats) {
   };
 }
 
+const DTLS_VERSIONS = { FEFF: 'DTLS 1.0', FEFD: 'DTLS 1.2', FEFC: 'DTLS 1.3' };
+
+// Phase 13: how the connection is encrypted, from the transport stats, or
+// null until the DTLS handshake has finished (Firefox does not report it).
+export function readEncryption(stats) {
+  for (const stat of stats.values()) {
+    if (stat.type !== 'transport' || stat.dtlsState !== 'connected') continue;
+    const certificate = stat.localCertificateId ? stats.get(stat.localCertificateId) : null;
+    return {
+      dtlsVersion: DTLS_VERSIONS[String(stat.tlsVersion).toUpperCase()] ?? `DTLS (version ${stat.tlsVersion ?? 'unknown'})`,
+      dtlsCipher: stat.dtlsCipher ?? 'unknown cipher',
+      srtpCipher: stat.srtpCipher ?? 'unknown cipher',
+      fingerprint: certificate ? `${certificate.fingerprintAlgorithm} ${certificate.fingerprint}` : null,
+    };
+  }
+  return null;
+}
+
 // Phase 12: one measurement from two consecutive readings, one second apart.
 //   rttMs           - round-trip time of the selected pair (ICE consent checks)
 //   jitterMs        - variation in packet arrival time of the received audio
