@@ -1,5 +1,8 @@
 import { FORCE_RELAY, ICE_SERVERS_URL, SIGNALING_URL } from './config.js';
 import { currentIceServers, describeIceServers, hasTurn, loadIceServers } from './ice.js';
+import {
+  clearCalls, compareByKind, describeSummary, download, exportJson, samplesCsv, saveCall, savedCalls, summaryCsv,
+} from './metrics.js';
 import { SignalingClient } from './signaling.js';
 import { CallSession, getLocalAudio, stopStream, watchAudioLevel } from './webrtc.js';
 
@@ -28,6 +31,17 @@ const ui = {
   micLevel: $('micLevel'),
   micStatus: $('micStatus'),
   statSetup: $('statSetup'),
+  statRtt: $('statRtt'),
+  statJitter: $('statJitter'),
+  statLoss: $('statLoss'),
+  statBitrateIn: $('statBitrateIn'),
+  statBitrateOut: $('statBitrateOut'),
+  statsState: $('statsState'),
+  recordCount: $('recordCount'),
+  exportSamplesButton: $('exportSamplesButton'),
+  exportSummaryButton: $('exportSummaryButton'),
+  exportJsonButton: $('exportJsonButton'),
+  clearRecordsButton: $('clearRecordsButton'),
   chatLog: $('chatLog'),
   chatForm: $('chatForm'),
   chatInput: $('chatInput'),
@@ -180,6 +194,18 @@ function render() {
     ? 'DataChannel open. The number is the round-trip time of a ping/pong over the channel.'
     : `DataChannel readyState: ${state.chatState}`;
 
+  const samples = state.call?.samples.length ?? 0;
+  ui.statsState.dataset.state = samples ? 'open' : 'closed';
+  ui.statsState.textContent = samples ? `Measuring · ${samples} s` : 'Not measuring';
+  const recorded = savedCalls().length;
+  const exportable = recorded > 0 || samples > 0;
+  ui.recordCount.textContent = recorded === 0 ? 'No calls recorded yet'
+    : `${recorded} call${recorded === 1 ? '' : 's'} recorded in this browser`;
+  ui.exportSamplesButton.disabled = !exportable;
+  ui.exportSummaryButton.disabled = !exportable;
+  ui.exportJsonButton.disabled = !exportable;
+  ui.clearRecordsButton.disabled = recorded === 0;
+
   ui.roomInfo.textContent = inRoom
     ? `Room "${state.room}": ${state.peers} of 2 peers present.`
     : 'Enter a room ID and press Join. Open the same room in a second tab or browser to add a peer.';
@@ -280,6 +306,55 @@ async function loadIceConfig() {
   log(`ICE servers from the signaling server: ${describeIceServers(ice.iceServers)}${turn}${expiry}`);
 }
 
+// Phase 12: the live values in the stats panel, from one sample per second.
+function showStats(sample) {
+  const value = (number, unit) => (number === null ? '—' : `${number} ${unit}`);
+  ui.statRtt.textContent = value(sample.rttMs, 'ms');
+  ui.statJitter.textContent = value(sample.jitterMs, 'ms');
+  ui.statLoss.textContent = sample.lossPct === null ? '—' : `${sample.lossPct.toFixed(2)} %`;
+  ui.statLoss.title = sample.intervalLossPct === null ? '' : `Last second: ${sample.intervalLossPct} %`;
+  ui.statBitrateIn.textContent = value(sample.bitrateInKbps, 'kbps');
+  ui.statBitrateOut.textContent = value(sample.bitrateOutKbps, 'kbps');
+}
+
+function clearStats() {
+  for (const element of [ui.statRtt, ui.statJitter, ui.statLoss, ui.statBitrateIn, ui.statBitrateOut]) {
+    element.textContent = '—';
+    element.title = '';
+  }
+}
+
+// The finished calls plus the current one, so a call can be exported while
+// it is still running.
+function exportableCalls() {
+  const calls = [...savedCalls()];
+  if (state.call?.samples.length) {
+    calls.push({ id: 'current', room: state.room, endedAt: null, ...state.call.record() });
+  }
+  return calls;
+}
+
+function exportFile(kind) {
+  const calls = exportableCalls();
+  if (!calls.length) return;
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  if (kind === 'samples') download(`webrtc-samples-${stamp}.csv`, samplesCsv(calls), 'text/csv');
+  if (kind === 'summary') download(`webrtc-summary-${stamp}.csv`, summaryCsv(calls), 'text/csv');
+  if (kind === 'json') download(`webrtc-calls-${stamp}.json`, exportJson(calls), 'application/json');
+  log(`Exported ${calls.length} call(s) as ${kind === 'json' ? 'JSON' : `${kind} CSV`}`);
+
+  const { byKind, turnOverhead } = compareByKind(calls);
+  for (const [pathKind, averages] of Object.entries(byKind)) {
+    log(`Average over ${averages.calls} ${pathKind} call(s): setup ${averages.setupTimeMs} ms, RTT ${averages.rttMs} ms, `
+      + `jitter ${averages.jitterMs} ms, loss ${averages.lossPct} %, bitrate in ${averages.bitrateInKbps} kbps`);
+  }
+  if (turnOverhead) {
+    const sign = (number) => (number === null ? 'n/a' : `${number > 0 ? '+' : ''}${number}`);
+    log(`TURN overhead vs ${turnOverhead.comparedWith}: setup ${sign(turnOverhead.setupTimeMs)} ms, `
+      + `RTT ${sign(turnOverhead.rttMs)} ms, jitter ${sign(turnOverhead.jitterMs)} ms, loss ${sign(turnOverhead.lossPct)} %`);
+  }
+}
+
 function createCall() {
   const { iceServers } = currentIceServers();
   if (state.forceRelay && !hasTurn(iceServers)) {
@@ -351,6 +426,11 @@ function createCall() {
       state.chatLatencyMs = ms;
       render();
     },
+    onStats: (sample) => {
+      if (session !== state.call) return;
+      showStats(sample);
+      render();
+    },
   });
   state.call = session;
   state.callState = 'new';
@@ -369,6 +449,12 @@ function createCall() {
 function endCall(reason) {
   if (!state.call) return;
   const { setupTimeMs } = state.call;
+  // Phase 12: keep the measurements of every call that got at least one sample.
+  if (state.call.samples.length) {
+    const saved = saveCall({ room: state.room, endedAt: new Date().toISOString(), ...state.call.record() });
+    log(`Call ${saved.id} recorded: ${describeSummary(saved)}`);
+  }
+  clearStats();
   if (state.chatState === 'open') addChatNotice('Chat closed');
   state.chatState = 'closed';
   state.chatLatencyMs = null;
@@ -537,6 +623,17 @@ ui.joinForm.addEventListener('submit', (event) => {
 });
 
 ui.muteButton.addEventListener('click', toggleMute);
+
+ui.exportSamplesButton.addEventListener('click', () => exportFile('samples'));
+ui.exportSummaryButton.addEventListener('click', () => exportFile('summary'));
+ui.exportJsonButton.addEventListener('click', () => exportFile('json'));
+ui.clearRecordsButton.addEventListener('click', () => {
+  const count = savedCalls().length;
+  if (!window.confirm(`Delete the ${count} recorded call(s) from this browser? Export them first if you need them.`)) return;
+  clearCalls();
+  log(`Deleted ${count} recorded call(s)`);
+  render();
+});
 
 ui.relayToggle.addEventListener('change', () => {
   state.forceRelay = ui.relayToggle.checked;

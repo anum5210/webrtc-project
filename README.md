@@ -918,7 +918,7 @@ TURN.
 
 ### How it works
 
-- Once a call connects, the browser is asked every 2 seconds (`getStats()`)
+- Once a call connects, the browser is asked every second (`getStats()`)
   which candidate pair it is using.
 - Each peer sends the type of its own end to the other peer over the chat
   channel. That way **both peers show the same badge**. (In Phase 6 they could
@@ -965,6 +965,94 @@ Connection type: TURN (relay) (this browser sends through TURN). Peer's end: prf
 | File | Change |
 | --- | --- |
 | `client/js/stats.js` | `classifyPath()` decides the connection type; `isPrivateAddress()` tells LAN addresses from public ones |
-| `client/js/webrtc.js` | Checks the path every 2 seconds and exchanges each side's type with the peer |
+| `client/js/webrtc.js` | Checks the path every second and exchanges each side's type with the peer |
 | `client/js/main.js` | Badge text, tooltip and event log lines |
 | `client/style.css` | Badge colours |
+
+## Phase 12: Performance monitoring and measurement
+
+**Goal:** measure the quality of each call and export the numbers, so direct,
+STUN and TURN calls can be compared in the report.
+
+### What is measured
+
+During a call the browser's statistics (`getStats()`) are read once per
+second. The **Call stats** panel shows the live values:
+
+| Value | What it means | Where it comes from |
+| --- | --- | --- |
+| RTT | Round-trip time between the two peers | `candidate-pair.currentRoundTripTime` |
+| Jitter | How unevenly the audio packets arrive | `inbound-rtp.jitter` |
+| Packet loss | Lost packets as a share of all packets, since the call started (hover for the last second) | `packetsLost / (packetsLost + packetsReceived)` |
+| Bitrate in / out | Audio data received / sent per second | change in `bytesReceived` / `bytesSent`, x 8 |
+| Setup time | From the offer to connected (Phase 7) | measured once per call |
+
+Every call is recorded automatically. When it ends, the event log shows a
+summary:
+
+```text
+Call 2 recorded: TURN (relay), 60 s, setup 1416 ms, RTT avg 378.1 ms, jitter avg 5.7 ms, loss 0 %, bitrate in/out avg 27.2/24.9 kbps
+```
+
+The recorded calls are kept in this browser, even after a page reload, until
+you press **Clear**.
+
+### Export the results
+
+Under the stats panel:
+
+| Button | File | Use it for |
+| --- | --- | --- |
+| **Samples CSV** | One row per second of every call | Graphs over time (RTT, bitrate) |
+| **Summary CSV** | One row per call, with averages | The results table in the report |
+| **JSON** | Everything, plus the averages per connection type and the TURN overhead | Keeping the raw data |
+
+Exporting also writes the averages per connection type and the **TURN
+overhead** (TURN minus direct) to the event log:
+
+```text
+Average over 3 direct call(s): setup 175 ms, RTT 1 ms, jitter 0.8 ms, loss 0 %, bitrate in 18.6 kbps
+Average over 3 relay call(s): setup 1416 ms, RTT 378.1 ms, jitter 5.7 ms, loss 0 %, bitrate in 27.2 kbps
+TURN overhead vs direct: setup +1241 ms, RTT +377.1 ms, jitter +4.9 ms, loss 0 %
+```
+
+Export before pressing **Clear**. Each browser only records its own calls, so
+export from the same device every time (the one that presses Start call).
+
+### Run the experiments
+
+Start the server with the TURN variables (Phase 10). Do each scenario 3 to 5
+times, and let each call run **at least 60 seconds** (talk or play some audio
+near the microphone):
+
+| Scenario | How | Expected badge |
+| --- | --- | --- |
+| Direct | Two tabs on one computer, or two devices on the same Wi-Fi | Direct (LAN) |
+| STUN | Laptop on Wi-Fi and phone on mobile data, through the tunnel (Phase 6) | STUN (srflx) or STUN (prflx) |
+| TURN | Same as STUN, with **Force TURN relay** ticked | TURN (relay) |
+
+Then press **Summary CSV** and **Samples CSV** and open the files in Excel.
+Fill in the table for the report:
+
+| Scenario | Calls | Setup time (ms) | RTT (ms) | Jitter (ms) | Loss (%) | Bitrate in (kbps) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Direct | | | | | | |
+| STUN | | | | | | |
+| TURN | | | | | | |
+| **TURN overhead** (TURN minus direct) | | | | | | |
+
+### Optional: a bad network
+
+To see how the call behaves on a poor connection, add delay and loss with
+[Clumsy](https://jagt.github.io/clumsy/) on Windows (for example "Lag 100 ms"
+and "Drop 5 %"), make a call, and compare the numbers. Chrome DevTools
+throttling does not affect WebRTC audio.
+
+### Files changed in Phase 12
+
+| File | Change |
+| --- | --- |
+| `client/js/stats.js` | Reads the audio counters and turns two readings into one sample |
+| `client/js/webrtc.js` | Reads `getStats()` every second (path and audio) and records the samples |
+| `client/js/metrics.js` | New. Stores the calls, makes the summaries, the comparison and the CSV/JSON files |
+| `client/js/main.js`, `index.html`, `style.css` | Live values and the export buttons |

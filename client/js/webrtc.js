@@ -1,6 +1,8 @@
 import { AUDIO_CONSTRAINTS } from './config.js';
 import { describeIceServers, hasTurn } from './ice.js';
-import { CANDIDATE_TYPES, classifyPath, getSelectedPair, parseCandidate } from './stats.js';
+import {
+  CANDIDATE_TYPES, classifyPath, computeSample, parseCandidate, readAudioCounters, selectedPairFromReport,
+} from './stats.js';
 
 export async function getLocalAudio() {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -52,10 +54,10 @@ export const SETUP_TIMEOUT_MS = 30000;
 // measure application-level round-trip time.
 export const CHAT_PING_INTERVAL_MS = 2000;
 
-// Phase 11: how often the selected candidate pair is read during a call, so
-// the badge follows a switch to another path (for example after a network
-// change).
-export const PATH_CHECK_INTERVAL_MS = 2000;
+// Phase 11/12: how often getStats() is read during a call. Each reading
+// updates the selected path (so the badge follows a switch to another path)
+// and records one RTT/jitter/loss/bitrate sample.
+export const STATS_INTERVAL_MS = 1000;
 
 // Longest chat message accepted from the peer (the input allows 1000).
 const MAX_CHAT_LENGTH = 2000;
@@ -78,7 +80,7 @@ function formatCounts(counts) {
 // - onLog(text, level) receives ICE diagnostics. level is 'debug' (console
 //   only), 'info' or 'error'.
 // - onConnectionType(pair) receives the selected candidate pair once the call
-//   is connected (see getSelectedPair in stats.js).
+//   is connected (see selectedPairFromReport in stats.js).
 // - A call that is not connected after SETUP_TIMEOUT_MS is reported to
 //   onStateChange as 'failed', with the same diagnosis as an ICE failure.
 //
@@ -97,10 +99,15 @@ function formatCounts(counts) {
 // offers TURN relay candidates and the call has to go through the TURN server.
 //
 // Phase 11: once connected, the selected pair is checked every
-// PATH_CHECK_INTERVAL_MS. Each peer sends the type of its own end over the
-// chat channel ({ type: 'path' }), so both can classify the path the same way
-// (see classifyPath in stats.js). onConnectionType({ pair, peer, kind, label,
+// STATS_INTERVAL_MS. Each peer sends the type of its own end over the chat
+// channel ({ type: 'path' }), so both can classify the path the same way (see
+// classifyPath in stats.js). onConnectionType({ pair, peer, kind, label,
 // note }) is called when the pair changes or the peer's report arrives.
+//
+// Phase 12: every STATS_INTERVAL_MS a sample (see computeSample in stats.js)
+// is added to samples and passed to onStats(sample). Each sample also has
+// time (ISO), t (seconds since connected) and the connection label and kind
+// at that moment. record() returns the whole call for export.
 export class CallSession {
   constructor({
     localStream,
@@ -115,6 +122,7 @@ export class CallSession {
     onChatState = () => {},
     onChatMessage = () => {},
     onChatLatency = () => {},
+    onStats = () => {},
   }) {
     this.polite = polite;
     this.onSignal = onSignal;
@@ -124,10 +132,16 @@ export class CallSession {
     this.onChatState = onChatState;
     this.onChatMessage = onChatMessage;
     this.onChatLatency = onChatLatency;
+    this.onStats = onStats;
     this.pingTimer = null;
-    this.pathTimer = null;
+    this.statsTimer = null;
+    this.polling = false;
     this.path = null;
     this.peerPath = null;
+    this.lastCounters = null;
+    this.samples = [];
+    this.startedAtIso = new Date().toISOString();
+    this.connectedAt = null;
     this.pendingCandidates = [];
     this.localCounts = emptyCounts();
     this.remoteCounts = emptyCounts();
@@ -213,10 +227,11 @@ export class CallSession {
         // Only the first connection counts; a later reconnect is not setup.
         if (this.setupTimeMs === null) {
           this.setupTimeMs = Math.round(performance.now() - (this.setupStartedAt ?? this.startedAt));
+          this.connectedAt = Date.now();
           const from = this.role === 'callee' ? 'offer received' : 'offer created';
           this.log(`Call setup time: ${this.setupTimeMs} ms (${this.role ?? 'caller'}, from ${from} to connected)`);
         }
-        this.watchPath();
+        this.watchStats();
       }
       // Explain a failure before onStateChange tears the call down.
       if (state === 'failed') this.diagnoseFailure();
@@ -343,25 +358,52 @@ export class CallSession {
     }
   }
 
-  // Once connected, keep asking the browser which candidate pair it uses. The
-  // pair can take a moment to show up in getStats(), and it can change later.
-  watchPath() {
-    if (this.pathTimer) return; // a reconnect after "disconnected" keeps the same timer
-    this.checkPath();
-    this.pathTimer = setInterval(() => this.checkPath(), PATH_CHECK_INTERVAL_MS);
+  // Once connected, read getStats() every STATS_INTERVAL_MS for the path and
+  // the audio statistics. The selected pair can take a moment to show up, and
+  // it can change later.
+  watchStats() {
+    if (this.statsTimer) return; // a reconnect after "disconnected" keeps the same timer
+    this.pollStats();
+    this.statsTimer = setInterval(() => this.pollStats(), STATS_INTERVAL_MS);
   }
 
-  async checkPath() {
-    if (this.closed) return;
-    let pair;
+  async pollStats() {
+    if (this.closed || this.polling) return;
+    this.polling = true;
+    let report;
     try {
-      pair = await getSelectedPair(this.pc);
+      report = await this.pc.getStats();
     } catch (error) {
       this.log(`Could not read connection statistics: ${error.message}`, 'debug');
       return;
+    } finally {
+      this.polling = false;
     }
-    if (this.closed || !pair) return;
+    if (this.closed) return;
 
+    const pair = selectedPairFromReport(report);
+    if (pair) this.updatePath(pair);
+
+    // Samples keep being recorded while the connection is interrupted, so a
+    // drop shows up as zero bitrate in the export.
+    const counters = readAudioCounters(report);
+    const sample = computeSample(counters, this.lastCounters, pair?.rttMs ?? null);
+    this.lastCounters = counters;
+    if (!sample) return;
+    const { label, kind } = this.path ? classifyPath(this.path, this.peerPath) : { label: null, kind: null };
+    const now = Date.now();
+    const timed = {
+      time: new Date(now).toISOString(),
+      t: Math.round((now - (this.connectedAt ?? now)) / 100) / 10,
+      connection: label,
+      kind,
+      ...sample,
+    };
+    this.samples.push(timed);
+    this.onStats(timed);
+  }
+
+  updatePath(pair) {
     const previous = this.path;
     this.path = pair; // also keeps the RTT current
     if (pair.key === previous?.key) return;
@@ -384,6 +426,28 @@ export class CallSession {
 
   reportPath() {
     this.onConnectionType({ pair: this.path, peer: this.peerPath, ...classifyPath(this.path, this.peerPath) });
+  }
+
+  // Phase 12: everything measured in this call, for the export. The call's
+  // connection type is the one most samples had.
+  record() {
+    const counts = new Map();
+    for (const { connection, kind } of this.samples) {
+      if (!connection) continue;
+      const entry = counts.get(connection) ?? { connection, kind, count: 0 };
+      entry.count += 1;
+      counts.set(connection, entry);
+    }
+    const main = [...counts.values()].sort((a, b) => b.count - a.count)[0];
+    return {
+      startedAt: this.startedAtIso,
+      role: this.role ?? 'caller',
+      forceRelay: this.forceRelay,
+      setupTimeMs: this.setupTimeMs,
+      connection: main?.connection ?? null,
+      kind: main?.kind ?? null,
+      samples: this.samples,
+    };
   }
 
   setupTimedOut() {
@@ -473,7 +537,7 @@ export class CallSession {
     this.closed = true;
     clearTimeout(this.setupTimer);
     clearInterval(this.pingTimer);
-    clearInterval(this.pathTimer);
+    clearInterval(this.statsTimer);
     this.chat.onopen = null;
     this.chat.onclose = null;
     this.chat.onmessage = null;

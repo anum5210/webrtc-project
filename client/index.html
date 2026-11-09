@@ -89,7 +89,10 @@
         </section>
 
         <section class="card">
-          <h2>Call stats</h2>
+          <div class="card-head">
+            <h2>Call stats</h2>
+            <span id="statsState" class="chat-state" data-state="closed" title="getStats() is read once per second during a call">Not measuring</span>
+          </div>
           <dl class="stats">
             <div class="stat"><dt>RTT</dt><dd id="statRtt">—</dd></div>
             <div class="stat"><dt>Jitter</dt><dd id="statJitter">—</dd></div>
@@ -98,6 +101,15 @@
             <div class="stat"><dt>Bitrate out</dt><dd id="statBitrateOut">—</dd></div>
             <div class="stat"><dt>Setup time</dt><dd id="statSetup">—</dd></div>
           </dl>
+          <div class="stats-actions">
+            <span id="recordCount" class="hint">No calls recorded yet</span>
+            <div class="stats-buttons">
+              <button id="exportSamplesButton" type="button" class="button secondary small" title="One row per second of every call">Samples CSV</button>
+              <button id="exportSummaryButton" type="button" class="button secondary small" title="One row per call, with averages">Summary CSV</button>
+              <button id="exportJsonButton" type="button" class="button secondary small" title="Every call with its samples, summary and the direct vs TURN comparison">JSON</button>
+              <button id="clearRecordsButton" type="button" class="button secondary small" title="Delete the recorded calls from this browser">Clear</button>
+            </div>
+          </div>
         </section>
       </div>
 

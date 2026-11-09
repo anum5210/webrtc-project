@@ -1,6 +1,7 @@
 // Helpers for reading ICE candidates and the connection statistics of an
 // RTCPeerConnection. Phase 6 uses them to show which kind of path a call
-// ended up on, and Phase 11 classifies that path (classifyPath).
+// ended up on, Phase 11 classifies that path (classifyPath), and Phase 12
+// turns the audio counters into RTT, jitter, loss and bitrate samples.
 //
 // Candidate types, as WebRTC reports them:
 //   host  - an address on the device itself (same machine or same LAN)
@@ -36,10 +37,9 @@ function describeEndpoint(stat) {
 }
 
 // Returns the candidate pair the connection is actually using, or null if
-// none has been selected yet.
-export async function getSelectedPair(pc) {
-  const stats = await pc.getStats();
-
+// none has been selected yet. stats is a getStats() report (Phase 12 reads
+// one report per second for both the path and the audio statistics).
+export function selectedPairFromReport(stats) {
   let pair = null;
   for (const stat of stats.values()) {
     // Chrome, Edge and Safari point at the selected pair from the transport.
@@ -72,8 +72,61 @@ export async function getSelectedPair(pc) {
     local: describeEndpoint(local),
     remote: describeEndpoint(remote),
     rttMs: typeof pair.currentRoundTripTime === 'number'
-      ? Math.round(pair.currentRoundTripTime * 1000)
+      ? round1(pair.currentRoundTripTime * 1000)
       : null,
+  };
+}
+
+const round1 = (value) => Math.round(value * 10) / 10;
+
+// Phase 12: the audio counters of one getStats() report.
+//   inbound-rtp  - what we receive: jitter, packets received and lost, bytes
+//   outbound-rtp - what we send: bytes
+export function readAudioCounters(stats) {
+  let inbound = null;
+  let outbound = null;
+  for (const stat of stats.values()) {
+    if ((stat.kind ?? stat.mediaType) !== 'audio') continue;
+    if (stat.type === 'inbound-rtp') inbound = stat;
+    else if (stat.type === 'outbound-rtp') outbound = stat;
+  }
+  return {
+    timestamp: inbound?.timestamp ?? outbound?.timestamp ?? null,
+    jitter: typeof inbound?.jitter === 'number' ? inbound.jitter : null,
+    packetsReceived: inbound?.packetsReceived ?? 0,
+    // Can briefly go negative when duplicate packets arrive.
+    packetsLost: Math.max(0, inbound?.packetsLost ?? 0),
+    bytesReceived: inbound?.bytesReceived ?? 0,
+    bytesSent: outbound?.bytesSent ?? 0,
+  };
+}
+
+// Phase 12: one measurement from two consecutive readings, one second apart.
+//   rttMs           - round-trip time of the selected pair (ICE consent checks)
+//   jitterMs        - variation in packet arrival time of the received audio
+//   lossPct         - packets lost / (lost + received) since the call started
+//   intervalLossPct - the same, for this interval only
+//   bitrate*Kbps    - change in bytes received/sent, x 8, per second
+// Returns null when there is no earlier reading to compare with.
+export function computeSample(current, previous, rttMs) {
+  if (!previous || current.timestamp === null || previous.timestamp === null) return null;
+  const seconds = (current.timestamp - previous.timestamp) / 1000;
+  if (seconds <= 0) return null;
+
+  const kbps = (now, before) => round1(Math.max(0, now - before) * 8 / seconds / 1000);
+  const percent = (lost, received) => (lost + received > 0 ? Math.round(lost / (lost + received) * 10000) / 100 : null);
+  const lostDelta = Math.max(0, current.packetsLost - previous.packetsLost);
+  const receivedDelta = Math.max(0, current.packetsReceived - previous.packetsReceived);
+
+  return {
+    rttMs,
+    jitterMs: current.jitter === null ? null : round1(current.jitter * 1000),
+    lossPct: percent(current.packetsLost, current.packetsReceived),
+    intervalLossPct: percent(lostDelta, receivedDelta),
+    bitrateInKbps: kbps(current.bytesReceived, previous.bytesReceived),
+    bitrateOutKbps: kbps(current.bytesSent, previous.bytesSent),
+    packetsReceived: current.packetsReceived,
+    packetsLost: current.packetsLost,
   };
 }
 
@@ -113,7 +166,7 @@ export function isPrivateAddress(address) {
 //   host/prflx, all private addresses         -> Direct (LAN)
 //   host with a public address (e.g. IPv6)    -> Direct (public IP)
 //
-// pair is what getSelectedPair() returned, peer is { localType, localPrivate }
+// pair is what selectedPairFromReport() returned, peer is { localType, localPrivate }
 // from the other browser, or null. Returns { kind, label, note }, where kind
 // is 'direct', 'stun' or 'relay'.
 export function classifyPath(pair, peer = null) {
