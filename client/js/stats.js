@@ -1,6 +1,6 @@
 // Helpers for reading ICE candidates and the connection statistics of an
 // RTCPeerConnection. Phase 6 uses them to show which kind of path a call
-// ended up on; Phase 8 adds the live audio statistics (RTT, jitter, loss).
+// ended up on, and Phase 11 classifies that path (classifyPath).
 //
 // Candidate types, as WebRTC reports them:
 //   host  - an address on the device itself (same machine or same LAN)
@@ -13,14 +13,6 @@
 //   relay - an address on a TURN server; the media is relayed through it
 
 export const CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay'];
-
-// Labels for the connection badge, keyed by connectionKind().
-export const CONNECTION_LABELS = {
-  host: 'Direct (host)',
-  srflx: 'STUN (srflx)',
-  prflx: 'Direct (prflx)',
-  relay: 'TURN (relay)',
-};
 
 // Accepts an RTCIceCandidate or the JSON object that came through signaling
 // ({ candidate: "candidate:... typ srflx ...", sdpMid, ... }) and returns the
@@ -70,8 +62,12 @@ export async function getSelectedPair(pc) {
   if (!local || !remote) return null;
 
   return {
+    // Changes when the browser switches to another candidate pair.
+    key: `${pair.localCandidateId}|${pair.remoteCandidateId}`,
     localType: local.candidateType,
     remoteType: remote.candidateType,
+    localPrivate: isPrivateAddress(local.address ?? local.ip ?? local.ipAddress),
+    remotePrivate: isPrivateAddress(remote.address ?? remote.ip ?? remote.ipAddress),
     protocol: local.protocol,
     local: describeEndpoint(local),
     remote: describeEndpoint(remote),
@@ -81,13 +77,68 @@ export async function getSelectedPair(pc) {
   };
 }
 
-// Reduces a selected pair to one word: relay if either end is a TURN relay,
-// otherwise srflx if a STUN-discovered address is used, otherwise prflx or host
-// (both direct paths).
-export function connectionKind(pair) {
-  const types = [pair.localType, pair.remoteType];
-  if (types.includes('relay')) return 'relay';
-  if (types.includes('srflx')) return 'srflx';
-  if (types.includes('prflx')) return 'prflx';
-  return 'host';
+// true for addresses that only exist inside a local network (RFC 1918,
+// carrier-grade NAT, loopback, link-local, IPv6 ULA, mDNS ".local" names),
+// false for public addresses, null when the browser hides the address (Chrome
+// does that for the peer's prflx candidates).
+export function isPrivateAddress(address) {
+  if (!address) return null;
+  const value = address.toLowerCase().replace(/^\[|\]$/g, '');
+  if (value.endsWith('.local')) return true;
+  const ipv4 = value.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    return a === 10 || a === 127
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254)
+      || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (value.includes(':')) return value === '::1' || /^f[cd]/.test(value) || /^fe[89ab]/.test(value);
+  return null;
+}
+
+// Phase 11: decides what kind of path the call uses.
+//
+// Each browser only knows its own end of the selected pair exactly; the
+// peer's end can show up as prflx with a hidden address. So both peers send
+// the type of their own (local) candidate over the chat channel, and the
+// classification uses the two local ends. Both peers then show the same
+// result. Until the peer's report arrives, the remote end of our pair is used.
+//
+//   relay on either end                       -> TURN (relay)
+//   srflx on either end                       -> STUN (srflx)
+//   prflx with a public address on either end -> STUN (prflx): a NAT mapping
+//                                                found during the checks
+//   host/prflx, all private addresses         -> Direct (LAN)
+//   host with a public address (e.g. IPv6)    -> Direct (public IP)
+//
+// pair is what getSelectedPair() returned, peer is { localType, localPrivate }
+// from the other browser, or null. Returns { kind, label, note }, where kind
+// is 'direct', 'stun' or 'relay'.
+export function classifyPath(pair, peer = null) {
+  const mine = { type: pair.localType, isPrivate: pair.localPrivate };
+  const theirs = peer
+    ? { type: peer.localType, isPrivate: peer.localPrivate }
+    : { type: pair.remoteType, isPrivate: pair.remotePrivate };
+  const ends = [mine, theirs];
+
+  if (mine.type === 'relay' || theirs.type === 'relay') {
+    const where = mine.type === theirs.type ? 'both peers send through TURN'
+      : mine.type === 'relay' ? 'this browser sends through TURN' : 'the peer sends through TURN';
+    return { kind: 'relay', label: 'TURN (relay)', note: where };
+  }
+  if (ends.some((end) => end.type === 'srflx')) {
+    return { kind: 'stun', label: 'STUN (srflx)', note: 'direct path through NAT, using an address found by STUN' };
+  }
+  if (ends.some((end) => end.type === 'prflx' && end.isPrivate === false)) {
+    return { kind: 'stun', label: 'STUN (prflx)', note: 'direct path through NAT, using an address learned during the connectivity checks' };
+  }
+  if (ends.some((end) => end.isPrivate === null)) {
+    return { kind: 'direct', label: 'Direct', note: 'direct path; waiting for the peer to report its side' };
+  }
+  if (ends.every((end) => end.isPrivate)) {
+    return { kind: 'direct', label: 'Direct (LAN)', note: 'both peers on the same local network' };
+  }
+  return { kind: 'direct', label: 'Direct (public IP)', note: 'direct path without NAT (a public address on the device)' };
 }

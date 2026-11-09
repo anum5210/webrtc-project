@@ -910,3 +910,61 @@ expires.
 | `client/js/main.js`, `index.html`, `style.css` | The **Force TURN relay** checkbox |
 | `coturn/setup-coturn.sh` | `TURN_SECRET` option for expiring passwords |
 | `server/ice-servers.test.js` | Tests, run with `npm test` |
+
+## Phase 11: Connection type detection
+
+**Goal:** show whether a call is direct, STUN-assisted or relayed through
+TURN.
+
+### How it works
+
+- Once a call connects, the browser is asked every 2 seconds (`getStats()`)
+  which candidate pair it is using.
+- Each peer sends the type of its own end to the other peer over the chat
+  channel. That way **both peers show the same badge**. (In Phase 6 they could
+  disagree, because a browser cannot always see the peer's real address.)
+- If the path changes during a call, the badge and the event log update.
+
+### What the badge means
+
+| Badge | Colour | Meaning |
+| --- | --- | --- |
+| **Direct (LAN)** | Green | Both peers on the same network, no server in between |
+| **Direct (public IP)** | Green | Direct path to a device with a public address (no NAT) |
+| **STUN (srflx)** | Purple | Direct path through NAT, using the public address found by STUN |
+| **STUN (prflx)** | Purple | Direct path through NAT, using a public address found during the connection checks |
+| **TURN (relay)** | Orange | The audio goes through our TURN server |
+| **no path found** | Red | The call failed |
+
+Hover over the badge to see both ends of the path, which side uses TURN, and
+the round-trip time.
+
+### Test it
+
+1. Start the server with the TURN variables (see Phase 10).
+2. **Direct:** open `http://localhost:8081` in two tabs, join the same room,
+   start a call. Both badges show **Direct (LAN)**.
+3. **TURN:** end the call, tick **Force TURN relay** in one tab, start a new
+   call. Both badges show **TURN (relay)**. The tooltip says
+   `this browser sends through TURN` in that tab and
+   `the peer sends through TURN` in the other.
+4. **STUN:** call between two networks (laptop on Wi-Fi, phone on mobile data,
+   through the tunnel from Phase 6). Without the checkbox the badge shows
+   **STUN (srflx)** or **STUN (prflx)**, or **TURN (relay)** if no direct path
+   was possible.
+
+The event log shows each result as:
+
+```text
+Selected path: relay 130.210.20.21:57672 ↔ prflx :17708 (udp, RTT 380 ms) → TURN (relay)
+Connection type: TURN (relay) (this browser sends through TURN). Peer's end: prflx, public address
+```
+
+### Files changed in Phase 11
+
+| File | Change |
+| --- | --- |
+| `client/js/stats.js` | `classifyPath()` decides the connection type; `isPrivateAddress()` tells LAN addresses from public ones |
+| `client/js/webrtc.js` | Checks the path every 2 seconds and exchanges each side's type with the peer |
+| `client/js/main.js` | Badge text, tooltip and event log lines |
+| `client/style.css` | Badge colours |

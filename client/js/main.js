@@ -1,7 +1,6 @@
 import { FORCE_RELAY, ICE_SERVERS_URL, SIGNALING_URL } from './config.js';
 import { currentIceServers, describeIceServers, hasTurn, loadIceServers } from './ice.js';
 import { SignalingClient } from './signaling.js';
-import { CONNECTION_LABELS, connectionKind } from './stats.js';
 import { CallSession, getLocalAudio, stopStream, watchAudioLevel } from './webrtc.js';
 
 const $ = (id) => document.getElementById(id);
@@ -80,6 +79,8 @@ const state = {
   chatLatencyMs: null,
   // Phase 10: use only TURN relay candidates (iceTransportPolicy 'relay').
   forceRelay: FORCE_RELAY,
+  // Phase 11: the last path written to the event log, so it is not repeated.
+  loggedPath: null,
 };
 
 // Readable text for every RTCPeerConnection.connectionState. failed and
@@ -237,17 +238,30 @@ function roomStatus() {
   setStatus(state.peers === 2 ? 'Peer in room' : 'Waiting for peer', state.peers === 2 ? 'ok' : 'warn');
 }
 
-// Shows which kind of path the call is using (host, srflx/prflx or relay).
-function showConnectionType(pair) {
-  const kind = connectionKind(pair);
-  const label = CONNECTION_LABELS[kind];
+function describePeerEnd(peer) {
+  if (!peer) return 'not reported yet';
+  const where = peer.localPrivate === null ? '' : peer.localPrivate ? ', private address' : ', public address';
+  return `${peer.localType}${where}`;
+}
+
+// Phase 11: shows which kind of path the call is using (see classifyPath in
+// stats.js). Called when the path changes and when the peer reports its end.
+function showConnectionType({ pair, peer, kind, label, note }) {
   const rtt = pair.rttMs === null ? '' : `, RTT ${pair.rttMs} ms`;
   setConnectionBadge(
     `Connection: ${label}`,
-    `Local ${pair.localType} ${pair.local}\nRemote ${pair.remoteType} ${pair.remote}\n${pair.protocol}${rtt}`,
+    `${label}: ${note}\nThis end: ${pair.localType} ${pair.local}\nPeer's end: ${describePeerEnd(peer)} (seen here as ${pair.remoteType} ${pair.remote})\n${pair.protocol}${rtt}`,
     kind,
   );
-  log(`Selected path: ${pair.localType} ${pair.local} ↔ ${pair.remoteType} ${pair.remote} (${pair.protocol}${rtt}) → ${label}`);
+  // Log each pair once, and again only if the peer's report changes the result.
+  const logKey = `${pair.key}|${label}`;
+  if (logKey === state.loggedPath) return;
+  const firstForPair = !state.loggedPath?.startsWith(`${pair.key}|`);
+  state.loggedPath = logKey;
+  if (firstForPair) {
+    log(`Selected path: ${pair.localType} ${pair.local} ↔ ${pair.remoteType} ${pair.remote} (${pair.protocol}${rtt}) → ${label}`);
+  }
+  log(`Connection type: ${label} (${note}). Peer's end: ${describePeerEnd(peer)}`);
 }
 
 // Phase 10: loads the STUN/TURN list from the signaling server when joining.
@@ -342,6 +356,7 @@ function createCall() {
   state.callState = 'new';
   state.chatState = 'connecting';
   state.chatLatencyMs = null;
+  state.loggedPath = null;
   ui.statSetup.textContent = 'measuring…';
   ui.statSetup.title = '';
   // The path type is only known once connected; until then ICE is still

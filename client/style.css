@@ -149,6 +149,12 @@ h1, h2 {
 .badge[data-state="error"]::before { background: var(--error); }
 .badge-muted { color: var(--muted); }
 
+/* Phase 11: connection type badge, coloured by the kind of path */
+.badge[data-kind="direct"] { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.badge[data-kind="stun"] { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+.badge[data-kind="relay"] { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
+.badge[data-kind="failed"] { background: var(--error-soft); border-color: transparent; color: var(--error); }
+
 @keyframes pulse {
   50% { opacity: 0.3; }
 }

@@ -1,6 +1,6 @@
 import { AUDIO_CONSTRAINTS } from './config.js';
 import { describeIceServers, hasTurn } from './ice.js';
-import { getSelectedPair, parseCandidate } from './stats.js';
+import { CANDIDATE_TYPES, classifyPath, getSelectedPair, parseCandidate } from './stats.js';
 
 export async function getLocalAudio() {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -52,6 +52,11 @@ export const SETUP_TIMEOUT_MS = 30000;
 // measure application-level round-trip time.
 export const CHAT_PING_INTERVAL_MS = 2000;
 
+// Phase 11: how often the selected candidate pair is read during a call, so
+// the badge follows a switch to another path (for example after a network
+// change).
+export const PATH_CHECK_INTERVAL_MS = 2000;
+
 // Longest chat message accepted from the peer (the input allows 1000).
 const MAX_CHAT_LENGTH = 2000;
 
@@ -90,6 +95,12 @@ function formatCounts(counts) {
 // Phase 10: iceServers is the STUN/TURN list from the signaling server (see
 // ice.js). forceRelay sets iceTransportPolicy to 'relay', so this browser only
 // offers TURN relay candidates and the call has to go through the TURN server.
+//
+// Phase 11: once connected, the selected pair is checked every
+// PATH_CHECK_INTERVAL_MS. Each peer sends the type of its own end over the
+// chat channel ({ type: 'path' }), so both can classify the path the same way
+// (see classifyPath in stats.js). onConnectionType({ pair, peer, kind, label,
+// note }) is called when the pair changes or the peer's report arrives.
 export class CallSession {
   constructor({
     localStream,
@@ -114,6 +125,9 @@ export class CallSession {
     this.onChatMessage = onChatMessage;
     this.onChatLatency = onChatLatency;
     this.pingTimer = null;
+    this.pathTimer = null;
+    this.path = null;
+    this.peerPath = null;
     this.pendingCandidates = [];
     this.localCounts = emptyCounts();
     this.remoteCounts = emptyCounts();
@@ -148,6 +162,7 @@ export class CallSession {
       this.onChatState('open');
       this.pingTimer = setInterval(() => this.sendChatData({ type: 'ping', t: performance.now() }), CHAT_PING_INTERVAL_MS);
       this.sendChatData({ type: 'ping', t: performance.now() });
+      this.sendPathReport();
     };
     this.chat.onclose = () => {
       clearInterval(this.pingTimer);
@@ -201,7 +216,7 @@ export class CallSession {
           const from = this.role === 'callee' ? 'offer received' : 'offer created';
           this.log(`Call setup time: ${this.setupTimeMs} ms (${this.role ?? 'caller'}, from ${from} to connected)`);
         }
-        this.reportConnectionType();
+        this.watchPath();
       }
       // Explain a failure before onStateChange tears the call down.
       if (state === 'failed') this.diagnoseFailure();
@@ -328,22 +343,47 @@ export class CallSession {
     }
   }
 
-  // Once connected, ask the browser which candidate pair it picked. The pair
-  // can take a moment to show up in getStats(), so retry a few times.
-  async reportConnectionType(attempt = 0) {
+  // Once connected, keep asking the browser which candidate pair it uses. The
+  // pair can take a moment to show up in getStats(), and it can change later.
+  watchPath() {
+    if (this.pathTimer) return; // a reconnect after "disconnected" keeps the same timer
+    this.checkPath();
+    this.pathTimer = setInterval(() => this.checkPath(), PATH_CHECK_INTERVAL_MS);
+  }
+
+  async checkPath() {
     if (this.closed) return;
+    let pair;
     try {
-      const pair = await getSelectedPair(this.pc);
-      if (this.closed) return;
-      if (pair) {
-        this.log(`Candidates seen: local (${formatCounts(this.localCounts)}); remote (${formatCounts(this.remoteCounts)})`);
-        this.onConnectionType(pair);
-        return;
-      }
+      pair = await getSelectedPair(this.pc);
     } catch (error) {
       this.log(`Could not read connection statistics: ${error.message}`, 'debug');
+      return;
     }
-    if (attempt < 4) setTimeout(() => this.reportConnectionType(attempt + 1), 500);
+    if (this.closed || !pair) return;
+
+    const previous = this.path;
+    this.path = pair; // also keeps the RTT current
+    if (pair.key === previous?.key) return;
+
+    if (!previous) {
+      this.log(`Candidates seen: local (${formatCounts(this.localCounts)}); remote (${formatCounts(this.remoteCounts)})`);
+    } else {
+      this.log(`Path changed from ${previous.localType} ↔ ${previous.remoteType} to ${pair.localType} ↔ ${pair.remoteType}`);
+    }
+    this.sendPathReport();
+    this.reportPath();
+  }
+
+  // Tells the peer what kind of candidate our end of the path is. Only the
+  // type and whether the address is private are sent, not the address.
+  sendPathReport() {
+    if (!this.path) return;
+    this.sendChatData({ type: 'path', localType: this.path.localType, localPrivate: this.path.localPrivate });
+  }
+
+  reportPath() {
+    this.onConnectionType({ pair: this.path, peer: this.peerPath, ...classifyPath(this.path, this.peerPath) });
   }
 
   setupTimedOut() {
@@ -421,6 +461,11 @@ export class CallSession {
     } else if (message?.type === 'pong' && Number.isFinite(message.t)) {
       // t is our own performance.now() echoed back, so no clock sync is needed.
       this.onChatLatency(Math.round(performance.now() - message.t));
+    } else if (message?.type === 'path' && CANDIDATE_TYPES.includes(message.localType)) {
+      const localPrivate = typeof message.localPrivate === 'boolean' ? message.localPrivate : null;
+      if (this.peerPath?.localType === message.localType && this.peerPath.localPrivate === localPrivate) return;
+      this.peerPath = { localType: message.localType, localPrivate };
+      if (this.path) this.reportPath();
     }
   }
 
@@ -428,6 +473,7 @@ export class CallSession {
     this.closed = true;
     clearTimeout(this.setupTimer);
     clearInterval(this.pingTimer);
+    clearInterval(this.pathTimer);
     this.chat.onopen = null;
     this.chat.onclose = null;
     this.chat.onmessage = null;
