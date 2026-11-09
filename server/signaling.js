@@ -2,6 +2,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
+const { createIceServersHandler, turnConfigFromEnv } = require('./ice-servers');
 
 const MAX_ROOM_ID_LENGTH = 128;
 
@@ -82,11 +83,18 @@ function createStaticHandler(rootDir) {
 const HEARTBEAT_INTERVAL_MS = 25000;
 
 // With no options this behaves exactly as before (WebSocket only). With
-// { staticDir } it also serves that folder over HTTP on the same port.
-function createSignalingServer(port = 8081, { staticDir, heartbeatMs = HEARTBEAT_INTERVAL_MS } = {}) {
+// { staticDir } it also serves that folder over HTTP on the same port, and
+// GET /ice-servers returns the STUN/TURN servers for the page (Phase 10).
+// turn is the result of turnConfigFromEnv(); null means public STUN only.
+function createSignalingServer(port = 8081, { staticDir, turn = null, heartbeatMs = HEARTBEAT_INTERVAL_MS } = {}) {
   let wss;
   if (staticDir) {
-    const httpServer = http.createServer(createStaticHandler(staticDir));
+    const serveStatic = createStaticHandler(staticDir);
+    const serveIceServers = createIceServersHandler(turn);
+    const httpServer = http.createServer((req, res) => {
+      if (req.url.split('?')[0] === '/ice-servers') serveIceServers(req, res);
+      else serveStatic(req, res);
+    });
     wss = new WebSocketServer({ server: httpServer });
     httpServer.listen(port);
 
@@ -253,11 +261,20 @@ if (require.main === module) {
   const clientDir = path.resolve(__dirname, '..', 'client');
   const serveClient = process.env.SERVE_CLIENT !== 'false' && fs.existsSync(clientDir);
 
-  const wss = createSignalingServer(port, serveClient ? { staticDir: clientDir } : {});
+  const turn = turnConfigFromEnv();
+  const wss = createSignalingServer(port, serveClient ? { staticDir: clientDir, turn } : {});
   wss.on('listening', () => {
     const listeningPort = wss.address().port;
     console.log(`WebSocket signaling server listening on port ${listeningPort}`);
-    if (serveClient) console.log(`Client served at http://localhost:${listeningPort}`);
+    if (serveClient) {
+      console.log(`Client served at http://localhost:${listeningPort}`);
+      if (!turn) {
+        console.log('ICE servers: public STUN only (set TURN_HOST to use your own STUN/TURN server)');
+      } else {
+        const auth = turn.secret ? `time-limited credentials, valid ${turn.ttlSeconds} s` : `fixed user "${turn.username}"`;
+        console.log(`ICE servers: STUN + TURN on ${turn.host}:${turn.port} (${auth})`);
+      }
+    }
   });
   wss.on('error', (error) => {
     console.error('WebSocket signaling server error:', error);

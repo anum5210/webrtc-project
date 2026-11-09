@@ -48,6 +48,10 @@
           <button id="joinButton" type="submit" class="button primary">Join</button>
         </div>
       </form>
+      <label class="toggle" title="Only use TURN relay candidates (iceTransportPolicy &quot;relay&quot;), so the audio goes through the TURN server even when a direct path exists. Can only be changed between calls.">
+        <input id="relayToggle" type="checkbox">
+        <span>Force TURN relay</span>
+      </label>
       <p id="roomInfo" class="hint">Enter a room ID and press Join. Open the same room in a second tab or browser to add a peer.</p>
     </section>
 

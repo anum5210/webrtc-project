@@ -787,3 +787,126 @@ that is never followed by `success` means the credentials are wrong.
 - The firewall rules you opened and the list of settings above.
 
 Record the details in `docs/phase9-test-log.md`.
+
+## Phase 10: Using our TURN server from the app
+
+**Goal:** make the app use our own coturn server (from Phase 9) for every
+call, and be able to force a call through the TURN relay.
+
+### How it works
+
+- The TURN address, username and password are **not** written in the client
+  code. `client/js/config.js` is public, so anyone could copy them from there.
+- Instead, the signaling server reads them from environment variables when it
+  starts.
+- When a page joins a room, it asks the signaling server for them at
+  `/ice-servers`, and uses them for the call.
+- The **Force TURN relay** checkbox makes the call use only the TURN server
+  (`iceTransportPolicy: 'relay'`). This lets us test and measure the relay
+  path even when a direct path would work.
+
+### Run it
+
+From the `server` folder in PowerShell. Use your own server IP and password,
+exactly as shown (no `< >` brackets):
+
+```powershell
+$env:TURN_HOST = '130.210.20.21'
+$env:TURN_USER = 'webrtcuser'
+$env:TURN_PASSWORD = 'your-password'
+npm start
+```
+
+The server should print:
+
+```text
+ICE servers: STUN + TURN on 130.210.20.21:3478 (fixed user "webrtcuser")
+```
+
+The variables only last for that PowerShell window. Set them again in every
+new window before `npm start`.
+
+### Test 1: one computer
+
+1. Open `http://localhost:8081` in two tabs.
+2. In the first tab, tick **Force TURN relay**.
+3. Join the same room in both tabs and press **Start call** in the first tab.
+
+It works if:
+
+- The badge shows **Connection: TURN (relay)**.
+- The event log shows `Local candidates: host 0, srflx 0, relay 2` and
+  `Selected path: relay 130.210.20.21:...`.
+
+Without the checkbox the two tabs connect directly (**Direct (host)**). That
+is correct: TURN is only used when it is needed or forced.
+
+### Test 2: two different networks
+
+1. Start the server as above.
+2. In a second PowerShell window, start a tunnel:
+
+   ```powershell
+   cloudflared tunnel --url http://localhost:8081
+   ```
+
+3. Open the `https://....trycloudflare.com` address it prints on your laptop
+   and on a phone using **mobile data** (Wi-Fi off). Join the same room on both.
+4. **Normal call:** leave **Force TURN relay** unticked and start a call. The
+   badge shows **STUN (srflx)** if a direct path worked, or **TURN (relay)** if
+   TURN had to rescue the call.
+5. **Forced relay:** tick **Force TURN relay** on the laptop and start a new
+   call. The badge must show **TURN (relay)**.
+6. For each call, write down the badge, the **Setup time** and the chat ping
+   (the number next to Chat). The relay call is usually slower, because the
+   audio goes through the server.
+
+### If it does not work
+
+| What you see in the event log | Fix |
+| --- | --- |
+| `ICE server error 401 ... TURN login refused` | Wrong username or password. Check with `Get-ChildItem Env:TURN*` (look for stray `<` `>` or spaces), fix it, restart `npm start` |
+| `ICE server error 701` and `no relay candidates` | The TURN server cannot be reached. Check that coturn is running and the ports are open (Phase 9) |
+| `no TURN server configured` | The server was started without `TURN_HOST`. Set the variables and restart |
+| `Could not load ICE servers` | Open the page from the server's address (`localhost:8081` or the tunnel), not from another static server |
+
+### Optional: passwords that expire
+
+A fixed password works forever for anyone who sees it. coturn can instead
+accept passwords that expire after 24 hours, signed with a secret that only
+the two servers know.
+
+1. Copy the `coturn` folder to the server again, then on the server run:
+
+   ```sh
+   cd ~/coturn
+   sudo TURN_SECRET=generate bash setup-coturn.sh
+   ```
+
+   It prints a secret. The old password stops working.
+
+2. Start the signaling server with the secret instead of the username and
+   password:
+
+   ```powershell
+   Remove-Item Env:TURN_USER, Env:TURN_PASSWORD -ErrorAction SilentlyContinue
+   $env:TURN_HOST = '130.210.20.21'
+   $env:TURN_SECRET = 'the-secret-it-printed'
+   npm start
+   ```
+
+The browser now gets a username like `1794220256:webrtc` (the expiry time)
+and a password calculated from it with HMAC-SHA1. coturn refuses it after it
+expires.
+
+### Files changed in Phase 10
+
+| File | Change |
+| --- | --- |
+| `server/ice-servers.js` | Builds the STUN/TURN list from the environment variables |
+| `server/signaling.js` | Serves it at `/ice-servers` |
+| `client/js/ice.js` | Fetches the list when joining a room |
+| `client/js/webrtc.js` | Uses the list, adds the forced relay option and clearer TURN error messages |
+| `client/js/main.js`, `index.html`, `style.css` | The **Force TURN relay** checkbox |
+| `coturn/setup-coturn.sh` | `TURN_SECRET` option for expiring passwords |
+| `server/ice-servers.test.js` | Tests, run with `npm test` |

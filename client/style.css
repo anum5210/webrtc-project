@@ -334,6 +334,28 @@ button:focus-visible {
   opacity: 0.45;
 }
 
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+
+.toggle:has(input:disabled) {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
 .hint {
   margin: 10px 0 0;
   color: var(--muted);

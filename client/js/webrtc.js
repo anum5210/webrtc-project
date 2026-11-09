@@ -1,4 +1,5 @@
-import { AUDIO_CONSTRAINTS, ICE_SERVERS } from './config.js';
+import { AUDIO_CONSTRAINTS } from './config.js';
+import { describeIceServers, hasTurn } from './ice.js';
 import { getSelectedPair, parseCandidate } from './stats.js';
 
 export async function getLocalAudio() {
@@ -85,10 +86,16 @@ function formatCounts(counts) {
 // - onChatMessage({ text, ts }) receives a message; ts is the sender's clock.
 // - onChatLatency(ms) receives the round-trip time of each ping/pong.
 // - sendChat(text) sends a message and returns it, or null if not open.
+//
+// Phase 10: iceServers is the STUN/TURN list from the signaling server (see
+// ice.js). forceRelay sets iceTransportPolicy to 'relay', so this browser only
+// offers TURN relay candidates and the call has to go through the TURN server.
 export class CallSession {
   constructor({
     localStream,
     polite,
+    iceServers,
+    forceRelay = false,
     onSignal,
     onRemoteStream,
     onStateChange,
@@ -118,8 +125,13 @@ export class CallSession {
     this.setupStartedAt = null;
     this.setupTimeMs = null;
     this.setupTimer = setTimeout(() => this.setupTimedOut(), SETUP_TIMEOUT_MS);
+    this.iceServers = iceServers;
+    this.forceRelay = forceRelay;
 
-    this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    this.pc = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: forceRelay ? 'relay' : 'all',
+    });
     localStream.getTracks().forEach((track) => this.pc.addTrack(track, localStream));
 
     this.pc.ontrack = (event) => onRemoteStream(event.streams[0]);
@@ -155,8 +167,14 @@ export class CallSession {
     // this for IPv6 or unreachable interfaces even when the call still works,
     // so it is information, not necessarily a failure.
     this.pc.onicecandidateerror = (event) => {
+      // 401 from a TURN server means the login was refused. Browsers may also
+      // report the normal 401 challenge that comes before a successful login,
+      // so it only matters if no relay candidate appears.
+      const hint = event.errorCode === 401 && /^turns?:/.test(event.url ?? '')
+        ? ' (TURN login refused: wrong or expired credentials, if no relay candidate follows)'
+        : '';
       this.log(
-        `ICE server error ${event.errorCode} for ${event.url || 'a local address'}: ${event.errorText || 'no details'}`,
+        `ICE server error ${event.errorCode} for ${event.url || 'a local address'}: ${event.errorText || 'no details'}${hint}`,
       );
     };
 
@@ -203,8 +221,8 @@ export class CallSession {
   announce() {
     if (this.announced) return;
     this.announced = true;
-    const urls = ICE_SERVERS.flatMap((server) => [].concat(server.urls));
-    this.log(`ICE servers: ${urls.join(', ')}`);
+    this.log(`ICE servers: ${describeIceServers(this.iceServers)}`);
+    if (this.forceRelay) this.log('Forced TURN relay: only relay candidates are gathered (iceTransportPolicy "relay")');
   }
 
   // Counts a candidate by type and logs it to the console. Local candidates
@@ -218,7 +236,15 @@ export class CallSession {
 
   summariseLocalCandidates() {
     this.log(`Local candidates: ${formatCounts(this.localCounts)}`);
-    if (this.localCounts.srflx === 0) {
+    if (hasTurn(this.iceServers) && this.localCounts.relay === 0) {
+      this.log(
+        'Warning: no relay candidates. The TURN server was not reachable or refused the login '
+        + '(check the server address, the firewall ports and the credentials).',
+        'error',
+      );
+    }
+    // With a forced relay no srflx candidates are gathered on purpose.
+    if (!this.forceRelay && this.localCounts.srflx === 0) {
       this.log(
         'Warning: no srflx candidates. The STUN server was not reachable from this device, '
         + 'so only addresses on the local network can be offered to the peer.',
@@ -339,11 +365,20 @@ export class CallSession {
     const local = this.localCounts;
     const remote = this.remoteCounts;
     const remoteTotal = remote.host + remote.srflx + remote.prflx + remote.relay;
+    const turn = hasTurn(this.iceServers);
     let reason;
     if (!this.pc.remoteDescription) {
       reason = 'The peer never answered (no SDP answer arrived). Check that the peer is still in the room and its signaling connection is up.';
-    } else if (remoteTotal === 0) {
+    } else if (remoteTotal === 0 && !(this.forceRelay && local.relay === 0)) {
+      // With a forced relay and no relay candidate of our own, the TURN login
+      // below is the real problem; the peer may have hit the same one.
       reason = 'No candidates arrived from the peer, so check the signaling connection.';
+    } else if (turn && local.relay === 0) {
+      reason = 'This device got no relay candidate: the TURN server was unreachable (UDP/TCP 3478 blocked) '
+        + 'or refused the login (wrong or expired credentials).';
+    } else if (turn && (this.forceRelay || remote.relay > 0)) {
+      reason = 'TURN gave out relay addresses but no path through the relay worked. Check that UDP 49152-65535 '
+        + 'is open in the cloud firewall and on the server itself (iptables), so coturn can carry the media.';
     } else if (local.srflx === 0) {
       reason = 'This device found no srflx candidate: the STUN server was unreachable (UDP is probably blocked on this network).';
     } else if (remote.srflx === 0) {

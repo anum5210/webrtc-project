@@ -1,4 +1,5 @@
-import { SIGNALING_URL } from './config.js';
+import { FORCE_RELAY, ICE_SERVERS_URL, SIGNALING_URL } from './config.js';
+import { currentIceServers, describeIceServers, hasTurn, loadIceServers } from './ice.js';
 import { SignalingClient } from './signaling.js';
 import { CONNECTION_LABELS, connectionKind } from './stats.js';
 import { CallSession, getLocalAudio, stopStream, watchAudioLevel } from './webrtc.js';
@@ -12,6 +13,7 @@ const ui = {
   randomRoomButton: $('randomRoomButton'),
   copyLinkButton: $('copyLinkButton'),
   copyLinkLabel: $('copyLinkLabel'),
+  relayToggle: $('relayToggle'),
   roomInfo: $('roomInfo'),
   statusLabel: $('statusLabel'),
   localTile: $('localTile'),
@@ -76,6 +78,8 @@ const state = {
   // Phase 8: chat DataChannel readyState and the latest ping/pong RTT.
   chatState: 'closed',
   chatLatencyMs: null,
+  // Phase 10: use only TURN relay candidates (iceTransportPolicy 'relay').
+  forceRelay: FORCE_RELAY,
 };
 
 // Readable text for every RTCPeerConnection.connectionState. failed and
@@ -139,6 +143,10 @@ function render() {
   ui.callButton.disabled = !inCall && !(inRoom && !state.joining && state.peers === 2);
   ui.callButton.classList.toggle('end', inCall);
   ui.callLabel.textContent = inCall ? 'End call' : 'Start call';
+  // The transport policy is fixed when the connection is created, so it can
+  // only be changed between calls.
+  ui.relayToggle.checked = state.forceRelay;
+  ui.relayToggle.disabled = inCall;
   ui.muteButton.disabled = !micOn;
   ui.muteButton.setAttribute('aria-pressed', String(muted));
   ui.muteLabel.textContent = muted ? 'Unmute' : 'Mute';
@@ -242,10 +250,32 @@ function showConnectionType(pair) {
   log(`Selected path: ${pair.localType} ${pair.local} ↔ ${pair.remoteType} ${pair.remote} (${pair.protocol}${rtt}) → ${label}`);
 }
 
+// Phase 10: loads the STUN/TURN list from the signaling server when joining.
+async function loadIceConfig() {
+  const ice = await loadIceServers();
+  if (ice.error) {
+    log(
+      `Could not load ICE servers from ${ICE_SERVERS_URL} (${ice.error}). `
+      + (ice.fromServer ? 'Keeping the previous list.' : 'Using public STUN only, without TURN.'),
+      'error',
+    );
+    return;
+  }
+  const expiry = ice.expiresAt === null ? '' : `, TURN credentials valid until ${new Date(ice.expiresAt).toLocaleString()}`;
+  const turn = hasTurn(ice.iceServers) ? '' : ' (no TURN server configured on the signaling server)';
+  log(`ICE servers from the signaling server: ${describeIceServers(ice.iceServers)}${turn}${expiry}`);
+}
+
 function createCall() {
+  const { iceServers } = currentIceServers();
+  if (state.forceRelay && !hasTurn(iceServers)) {
+    log('Force TURN relay is on, but there is no TURN server in the ICE server list, so this call cannot connect.', 'error');
+  }
   const session = new CallSession({
     localStream: state.localStream,
     polite: state.polite,
+    iceServers,
+    forceRelay: state.forceRelay,
     onSignal: (message) => {
       if (signaling.isOpen) signaling.send(message);
     },
@@ -385,7 +415,7 @@ async function join(room) {
 
   try {
     setStatus('Connecting to signaling server…', 'warn');
-    await signaling.connect();
+    await Promise.all([signaling.connect(), loadIceConfig()]);
     state.room = room;
     signaling.send({ type: 'join', room });
   } catch (error) {
@@ -492,6 +522,14 @@ ui.joinForm.addEventListener('submit', (event) => {
 });
 
 ui.muteButton.addEventListener('click', toggleMute);
+
+ui.relayToggle.addEventListener('change', () => {
+  state.forceRelay = ui.relayToggle.checked;
+  log(state.forceRelay
+    ? 'Force TURN relay on: the next call only uses relay candidates'
+    : 'Force TURN relay off: the next call may use any path');
+  render();
+});
 
 ui.chatForm.addEventListener('submit', (event) => {
   event.preventDefault();

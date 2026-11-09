@@ -22,23 +22,19 @@ export const AUDIO_CONSTRAINTS = {
   video: false,
 };
 
-// Public STUN servers (Google). STUN only tells a peer its public address, so
-// it cannot help when both sides are behind strict NATs.
-//
-// Phase 9 set up our own coturn STUN + TURN server (see coturn/ and the
-// README). It is not used by the app yet: Phase 10 adds it to this list. The
-// entries will look like this (replace YOUR_SERVER_IP and the credentials
-// with the values printed by coturn/setup-coturn.sh):
-//
-//   { urls: 'stun:YOUR_SERVER_IP:3478' },
-//   {
-//     urls: [
-//       'turn:YOUR_SERVER_IP:3478?transport=udp',
-//       'turn:YOUR_SERVER_IP:3478?transport=tcp',
-//     ],
-//     username: 'webrtcuser',
-//     credential: 'the-password-you-chose',
-//   },
+// Phase 10: the STUN/TURN servers come from the signaling server
+// (GET /ice-servers), which reads our coturn address and credentials from its
+// environment variables. They are not written here because this file is in
+// Git and is downloaded by every visitor, so a TURN password in it would let
+// anyone relay traffic through our server. See ice.js.
+export const ICE_SERVERS_URL = new URL('/ice-servers', SIGNALING_URL.replace(/^ws/, 'http')).href;
+
+// Used when /ice-servers cannot be reached, for example when the page is
+// served by the old static server on port 3000. Public STUN (Google) only, so
+// calls behind strict NATs can fail.
 export const ICE_SERVERS = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
 ];
+
+// Start with "Force TURN relay" ticked when the page URL has ?relay=1.
+export const FORCE_RELAY = params.get('relay') === '1';
