@@ -108,7 +108,21 @@
               <button id="exportSummaryButton" type="button" class="button secondary small" title="One row per call, with averages">Summary CSV</button>
               <button id="exportJsonButton" type="button" class="button secondary small" title="Every call with its samples, summary and the direct vs TURN comparison">JSON</button>
               <button id="clearRecordsButton" type="button" class="button secondary small" title="Delete the recorded calls from this browser">Clear</button>
+              <button id="explainButton" type="button" class="button primary small" title="Ask an AI model (through OpenRouter) what the numbers mean and why (sends the measurements, no IP addresses)">Explain with AI</button>
             </div>
+          </div>
+          <div id="aiPanel" class="ai-panel" hidden>
+            <div class="ai-head">
+              <span class="ai-title">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3zM19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" fill="currentColor"/></svg>
+                AI explanation
+              </span>
+              <button id="aiCloseButton" type="button" class="ai-close" aria-label="Close the explanation" title="Close">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              </button>
+            </div>
+            <div id="aiText" class="ai-body" aria-live="polite"></div>
+            <p id="aiMeta" class="ai-meta"></p>
           </div>
         </section>
       </div>

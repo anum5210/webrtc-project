@@ -596,6 +596,261 @@ button:focus-visible {
   font-size: 0.8rem;
 }
 
+/* AI explanation of the stats */
+
+.ai-panel {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card-subtle);
+}
+
+.ai-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ai-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+
+.ai-title svg {
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+}
+
+.ai-close {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.ai-close:hover {
+  background: var(--border);
+  color: var(--text);
+}
+
+.ai-close svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ai-body {
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ai-body p {
+  margin: 0;
+}
+
+/* Verdict and one-line summary */
+.ai-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+}
+
+.ai-summary {
+  flex: 1 1 220px;
+  font-size: 0.95rem;
+  font-weight: 500;
+}
+
+.ai-chip,
+.ai-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ai-chip {
+  padding: 4px 12px;
+  font-size: 0.8rem;
+}
+
+.ai-chip::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.ai-rating {
+  padding: 1px 8px;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+[data-rating="good"].ai-chip, [data-rating="good"].ai-rating { background: var(--ok-soft); color: var(--ok); }
+[data-rating="ok"].ai-chip, [data-rating="ok"].ai-rating { background: var(--warn-soft); color: var(--warn); }
+[data-rating="poor"].ai-chip, [data-rating="poor"].ai-rating { background: var(--error-soft); color: var(--error); }
+
+/* One row per metric, with a coloured edge for its rating */
+.ai-metrics {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-metric {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+}
+
+.ai-metric[data-rating="good"] { border-left-color: var(--ok); }
+.ai-metric[data-rating="ok"] { border-left-color: var(--warn); }
+.ai-metric[data-rating="poor"] { border-left-color: var(--error); }
+
+.ai-metric-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-metric-name {
+  font-weight: 600;
+}
+
+.ai-metric-value {
+  margin-left: auto;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-metric-why {
+  margin-top: 2px !important;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+/* Comparison, unusual things, tips */
+.ai-note {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+}
+
+.ai-note[data-tone="warn"] { background: var(--warn-soft); }
+.ai-note[data-tone="tip"] { background: var(--ok-soft); }
+
+.ai-note-label {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+}
+
+.ai-note[data-tone="warn"] .ai-note-label { color: var(--warn); }
+.ai-note[data-tone="tip"] .ai-note-label { color: var(--ok); }
+
+.ai-note ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.ai-meta {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.ai-meta:empty {
+  display: none;
+}
+
+/* Loading placeholder */
+.ai-loading-text {
+  margin-bottom: 10px !important;
+  color: var(--muted);
+}
+
+.ai-skeleton {
+  height: 12px;
+  margin-top: 8px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--border) 25%, var(--card) 50%, var(--border) 75%);
+  background-size: 200% 100%;
+  animation: ai-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes ai-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-skeleton { animation: none; }
+}
+
+.ai-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.ai-error p {
+  flex: 1 1 200px;
+}
+
+/* Plain-text answer, when the model did not use the JSON format */
+.ai-markdown h3 {
+  margin: 12px 0 4px;
+  font-size: 0.875rem;
+}
+
+.ai-markdown h3:first-child {
+  margin-top: 0;
+}
+
+.ai-markdown p,
+.ai-markdown ul {
+  margin: 0 0 6px;
+}
+
+.ai-markdown ul {
+  padding-left: 18px;
+}
+
 /* Chat */
 
 .chat-card {

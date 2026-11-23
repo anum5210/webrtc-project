@@ -1,4 +1,5 @@
 import { FORCE_RELAY, ICE_SERVERS_URL, SIGNALING_URL } from './config.js';
+import { requestExplanation, showError, showExplanation, showLoading } from './explain.js';
 import { currentIceServers, describeIceServers, hasTurn, loadIceServers } from './ice.js';
 import {
   clearCalls, compareByKind, describeSummary, download, exportJson, samplesCsv, saveCall, savedCalls, summaryCsv,
@@ -42,6 +43,11 @@ const ui = {
   exportSummaryButton: $('exportSummaryButton'),
   exportJsonButton: $('exportJsonButton'),
   clearRecordsButton: $('clearRecordsButton'),
+  explainButton: $('explainButton'),
+  aiPanel: $('aiPanel'),
+  aiMeta: $('aiMeta'),
+  aiText: $('aiText'),
+  aiCloseButton: $('aiCloseButton'),
   chatLog: $('chatLog'),
   chatForm: $('chatForm'),
   chatInput: $('chatInput'),
@@ -106,6 +112,8 @@ const state = {
   forceRelay: FORCE_RELAY,
   // Phase 11: the last path written to the event log, so it is not repeated.
   loggedPath: null,
+  // True while waiting for the AI explanation of the stats.
+  explaining: false,
 };
 
 // Readable text for every RTCPeerConnection.connectionState. failed and
@@ -218,6 +226,8 @@ function render() {
   ui.exportSummaryButton.disabled = !exportable;
   ui.exportJsonButton.disabled = !exportable;
   ui.clearRecordsButton.disabled = recorded === 0;
+  ui.explainButton.disabled = !exportable || state.explaining;
+  ui.explainButton.textContent = state.explaining ? 'Explaining…' : 'Explain with AI';
 
   ui.roomInfo.textContent = inRoom
     ? `Room "${state.room}": ${state.peers} of 2 peers present.`
@@ -334,6 +344,32 @@ function clearStats() {
   for (const element of [ui.statRtt, ui.statJitter, ui.statLoss, ui.statBitrateIn, ui.statBitrateOut]) {
     element.textContent = '—';
     element.title = '';
+  }
+}
+
+// Asks the server (and through it an AI model on OpenRouter) to explain the
+// recorded stats.
+async function explainStats() {
+  const calls = exportableCalls();
+  if (!calls.length || state.explaining) return;
+  state.explaining = true;
+  ui.aiPanel.hidden = false;
+  ui.aiMeta.textContent = '';
+  showLoading(ui.aiText);
+  render();
+  try {
+    const answer = await requestExplanation(calls);
+    showExplanation(ui.aiText, answer);
+    const { callsSent, model } = answer;
+    ui.aiMeta.textContent = `Based on ${callsSent} call${callsSent === 1 ? '' : 's'} · ${model} · `
+      + `${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. AI can be wrong.`;
+    log(`AI explanation received for ${callsSent} call(s)`);
+  } catch (error) {
+    showError(ui.aiText, error.message, explainStats);
+    log(`AI explanation failed: ${error.message}`, 'error');
+  } finally {
+    state.explaining = false;
+    render();
   }
 }
 
@@ -723,6 +759,10 @@ ui.muteButton.addEventListener('click', toggleMute);
 ui.exportSamplesButton.addEventListener('click', () => exportFile('samples'));
 ui.exportSummaryButton.addEventListener('click', () => exportFile('summary'));
 ui.exportJsonButton.addEventListener('click', () => exportFile('json'));
+ui.explainButton.addEventListener('click', explainStats);
+ui.aiCloseButton.addEventListener('click', () => {
+  ui.aiPanel.hidden = true;
+});
 ui.clearRecordsButton.addEventListener('click', () => {
   const count = savedCalls().length;
   if (!window.confirm(`Delete the ${count} recorded call(s) from this browser? Export them first if you need them.`)) return;

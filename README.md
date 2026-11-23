@@ -11,13 +11,14 @@ signaling server (Node.js) and our own STUN/TURN server (coturn).
 - Own STUN/TURN server; **Force TURN relay** option
 - Connection type badge: Direct, STUN or TURN
 - Live stats (RTT, jitter, packet loss, bitrate) with CSV/JSON export
+- **Explain with AI**: a free AI model (OpenRouter) explains the stats and the networking reasons behind them
 - Recovery from network drops (ICE restart) and signaling drops (reconnect)
 
 ## Project structure
 
 | Folder | Contents |
 | --- | --- |
-| `server/` | Signaling server (`signaling.js`), TURN credentials (`ice-servers.js`), tests |
+| `server/` | Signaling server (`signaling.js`), TURN credentials (`ice-servers.js`), AI explanation (`explain-stats.js`), tests |
 | `client/` | Web page: `index.html`, `style.css`, `js/` (UI, WebRTC, stats, export) |
 | `coturn/` | coturn config template and install script |
 | `docs/` | Architecture, test checklist, test logs |
@@ -34,21 +35,25 @@ npm install
 
 ## Run
 
-From the `server` folder (PowerShell). Replace the IP and password with your
-own TURN server's values:
+Settings and passwords go in `server/.env` (it is in `.gitignore`, so it is
+never committed). From the `server` folder (PowerShell):
 
 ```powershell
-$env:TURN_HOST = '130.210.20.21'
-$env:TURN_USER = 'webrtcuser'
-$env:TURN_PASSWORD = 'your-password'
+copy .env.example .env
+notepad .env      # fill in your TURN server IP, user, password, API key
 npm start
 ```
 
 Open `http://localhost:8081` in two tabs, join the same room, press
 **Start call**.
 
-Without the `TURN_*` variables the app still works, with public STUN only.
-The variables only last for that PowerShell window.
+- Empty `TURN_HOST`: the app still works, with public STUN only.
+- Empty `OPENROUTER_API_KEY`: everything works except **Explain with AI**
+  (free key at <https://openrouter.ai/keys>). The default model
+  `openrouter/free` picks a free model; to choose one, set `OPENROUTER_MODEL`
+  to an id from <https://openrouter.ai/models> (filter by free).
+- A variable set in PowerShell (`$env:TURN_PASSWORD = '...'`) wins over
+  `.env`. Restart `npm start` after editing `.env`.
 
 ## Call between two networks
 
@@ -92,7 +97,7 @@ again, or use `ngrok http 8081`.
 
    For passwords that expire after 24 hours, run
    `sudo TURN_SECRET=generate bash setup-coturn.sh` instead and start the
-   signaling server with `$env:TURN_SECRET` (no user/password).
+   signaling server with `TURN_SECRET` in `server/.env` (no user/password).
 
 4. Check it on the [Trickle ICE page](https://webrtc.github.io/samples/src/content/peerconnection/trickle-ice/):
    add `turn:130.210.20.21:3478?transport=udp` with the username and
@@ -111,6 +116,10 @@ again, or use `ngrok http 8081`.
 - **Call stats**: live values; every call is recorded in the browser.
   **Samples CSV**, **Summary CSV** and **JSON** export the results, and the
   event log shows the averages and the TURN overhead.
+- **Explain with AI**: sends the last 10 calls' measurements (no IP
+  addresses, room names or chat) to the AI model through the server. It answers
+  whether each number is good, why (TURN hop, NAT, Wi-Fi, congestion...),
+  what was unusual, and what to try. Limited to 10 requests per minute.
 - **Event log**: every step of the call, including errors and their cause.
 
 ## Tests
@@ -126,12 +135,14 @@ Manual tests: [docs/test-checklist.md](docs/test-checklist.md).
 
 | Problem | Fix |
 | --- | --- |
-| `ICE server error 401` | Wrong TURN username/password. Check with `Get-ChildItem Env:TURN*` (no `<` `>` or spaces), restart `npm start` |
+| `ICE server error 401` | Wrong TURN username/password in `server/.env` (no `<` `>` or spaces). Also check `Get-ChildItem Env:TURN*`: old PowerShell values win over `.env` (close the window). Restart `npm start` |
 | `ICE server error 701`, no relay candidates | TURN server stopped or ports blocked |
 | Mic not allowed | Open the page via `http://localhost` or the `https://` tunnel |
 | Both devices show Direct (LAN) | They are on the same Wi-Fi; put one on mobile data |
 | Port 8081 in use | `$env:PORT = 8082; npm start` |
 | No sound on a phone | Tap the page, then end and start the call again |
+| `AI is not set up on the server` | Set `OPENROUTER_API_KEY` in `server/.env`, restart `npm start` |
+| AI says model not found / not free | Set `OPENROUTER_MODEL` in `server/.env` to a model marked free on openrouter.ai/models |
 
 ## Documentation
 

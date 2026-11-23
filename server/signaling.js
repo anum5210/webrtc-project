@@ -3,6 +3,7 @@ const http = require('http');
 const path = require('path');
 const { WebSocketServer, WebSocket } = require('ws');
 const { createIceServersHandler, turnConfigFromEnv } = require('./ice-servers');
+const { createExplainHandler, DEFAULT_MODEL } = require('./explain-stats');
 
 const MAX_ROOM_ID_LENGTH = 128;
 
@@ -97,6 +98,7 @@ const MAX_CLIENT_ID_LENGTH = 64;
 function createSignalingServer(port = 8081, {
   staticDir,
   turn = null,
+  explain = null,
   heartbeatMs = HEARTBEAT_INTERVAL_MS,
   reconnectGraceMs = RECONNECT_GRACE_MS,
 } = {}) {
@@ -104,8 +106,12 @@ function createSignalingServer(port = 8081, {
   if (staticDir) {
     const serveStatic = createStaticHandler(staticDir);
     const serveIceServers = createIceServersHandler(turn);
+    // explain: the POST /explain-stats handler (AI explanation of the stats).
+    const serveExplain = explain ?? createExplainHandler();
     const httpServer = http.createServer((req, res) => {
-      if (req.url.split('?')[0] === '/ice-servers') serveIceServers(req, res);
+      const route = req.url.split('?')[0];
+      if (route === '/ice-servers') serveIceServers(req, res);
+      else if (route === '/explain-stats') serveExplain(req, res);
       else serveStatic(req, res);
     });
     wss = new WebSocketServer({ server: httpServer });
@@ -308,7 +314,17 @@ function createSignalingServer(port = 8081, {
   return wss;
 }
 
+// Reads the settings and passwords from server/.env (copy .env.example).
+// Variables already set in the shell win over the file.
+function loadSettings() {
+  const file = path.join(__dirname, '.env');
+  if (!fs.existsSync(file)) return;
+  process.loadEnvFile(file);
+  console.log('Settings loaded from server/.env');
+}
+
 if (require.main === module) {
+  loadSettings();
   const port = Number(process.env.PORT || 8081);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error('PORT must be an integer between 0 and 65535.');
@@ -331,6 +347,9 @@ if (require.main === module) {
         const auth = turn.secret ? `time-limited credentials, valid ${turn.ttlSeconds} s` : `fixed user "${turn.username}"`;
         console.log(`ICE servers: STUN + TURN on ${turn.host}:${turn.port} (${auth})`);
       }
+      console.log(process.env.OPENROUTER_API_KEY
+        ? `AI stats explanation: on (OpenRouter, model ${process.env.OPENROUTER_MODEL || DEFAULT_MODEL})`
+        : 'AI stats explanation: off (set OPENROUTER_API_KEY to turn it on)');
     }
   });
   wss.on('error', (error) => {
